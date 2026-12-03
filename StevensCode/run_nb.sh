@@ -3,8 +3,10 @@
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=48G
 #SBATCH --time=03:00:00
+#SBATCH --output=logs/slurm-%j.out
 source ~/jsl-env/bin/activate
 script="${SLURM_TMPDIR:-/tmp}/$1.${SLURM_JOB_ID:-local}.py"     # private copy for this job, so parallel jobs can't collide
+if [ -n "$NOGPU" ]; then export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK; echo "CPU job: GPU hidden, $SLURM_CPUS_PER_TASK cores"; fi
 python - "$script" "$@" <<'EOF'
 import json, sys
 script, name, keep = sys.argv[1], sys.argv[2], sys.argv[3:]     # output file, notebook name, headings of the sections to run (none = all)

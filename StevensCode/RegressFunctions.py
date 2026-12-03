@@ -83,11 +83,11 @@ def run_regression_sweep(X, y, train_sizes, λ=1e-8, n_repeats=250, test_size=0.
             if kern == "NTK":
                 s_ = torch.as_tensor(sub_idx, device=dev)
                 Ktr, Kte = ntk(Xtr_t[s_], Xtr_t[s_], depth), ntk(Xte_t, Xtr_t[s_], depth)
-                A  = Ktr + λ * n * torch.eye(n, dtype=torch.float64, device=dev)
+                Ktr.diagonal().add_(λ * n)
                 ym = y_global_mean if center else 0.0
                 yt = torch.tensor(y_train[sub_idx] - ym, dtype=torch.float64, device=dev)
-                # y_pred = (G_te[:, s_] @ torch.linalg.solve(A, yt)).numpy()
-                y_pred = (Kte @ torch.linalg.solve(A, yt)).cpu().numpy() + ym
+                y_pred = (Kte @ torch.linalg.solve(Ktr, yt)).cpu().numpy() + ym 
+                del Ktr, Kte 
             else:
                 y_pred = ridge_fit(X_train_s[sub_idx], y_train[sub_idx], X_test_s, λ, center=center, y_mean=y_global_mean, kernel=kern)
 ################################################################
@@ -95,7 +95,7 @@ def run_regression_sweep(X, y, train_sizes, λ=1e-8, n_repeats=250, test_size=0.
             ls.append(mean_squared_error(target, y_pred))
         losses.append(np.mean(ls))
         stds.append(np.std(ls))
-        print(f'  {n:6d}  |  {losses[-1]:.6f}')
+        print(f'  {n:6d}  |  {losses[-1]:.6e}  +/- {stds[-1]:.6e}')
     return np.array(losses), np.array(stds)
 
 
@@ -154,15 +154,22 @@ def preprocess(Z): # drops constants, centers * /std
 
 def ntk(x, xp, depth=1):
     """NTK of a bias-free ReLU MLP with `depth` hidden layers (He init). depth=1 is the old 2-layer kernel (x2)."""
-    nx, nxp = x.norm(dim=1, keepdim=True), xp.norm(dim=1, keepdim=True)
-    norm = nx * nxp.T
+    nx, nxp = x.norm(dim=1, keepdim=True), xp.norm(dim=1, keepdim=True).T
+    # norm = nx * nxp.T
     S = x @ xp.T                                                     # Sigma^(0): input Gram
     Th = S.clone()                                                   # Theta^(0)
+    w = torch.empty_like(S)
     for _ in range(depth):
-        u = (S / norm).clamp(-1, 1);  th = torch.arccos(u)
-        Sdot = (torch.pi - th) / torch.pi                            # E[σ'σ'] (He-normalised)
-        S = norm * (torch.sin(th) + (torch.pi - th) * u) / torch.pi  # E[σσ]: next-layer Gram
-        Th = Th * Sdot + S                                           # Theta^(l) = Theta^(l-1) Sdot^(l) + Sigma^(l)
+        S.div_(torch.mul(nx, nxp, out=w)).clamp_(-1, 1)              # u = cos(theta), written over S
+        torch.arccos(S, out=w).neg_().add_(torch.pi)                 # w = pi - theta
+        # u = (S / norm).clamp(-1, 1);  th = torch.arccos(u)           ## wastes memory to create u .... 
+        # Sdot = (torch.pi - th) / torch.pi                            ## also wastes memory
+        # S = norm * (torch.sin(th) + (torch.pi - th) * u) / torch.pi  ## also wastes memory
+        # Th = Th * Sdot + S                                           ## also wastes memory
+        Th.mul_(w).div_(torch.pi)                                    # Theta^(l-1) * Sdot,  Sdot = (pi - theta)/pi   (E[σ'σ'], He-normalised)
+        S.mul_(w).add_(w.sin_())                                     # (pi - theta) u + sin(theta),  using sin(pi - theta) = sin(theta)
+        S.mul_(torch.mul(nx, nxp, out=w)).div_(torch.pi)             # Sigma^(l) = norm * (...) / pi   (E[σσ]): next-layer Gram
+        Th.add_(S)                                                   # Theta^(l) = Theta^(l-1) Sdot^(l) + Sigma^(l)
     return Th
 
 
