@@ -131,3 +131,14 @@ def bias_bound(x_b, delta_bar, se, x):
     """
     B = np.minimum.accumulate((np.abs(delta_bar) + se)[::-1])[::-1]
     return np.interp(np.log(x), np.log(x_b), B, left=B[0], right=np.nan)
+
+
+def local_exponents_unc(samples, cal, ks):
+    """a(k) of the mean of the samples at the centres ks, its uncertainty sqrt(SEM^2 + B^2), the SEM and B.
+
+    samples: Richardson samples (rows) of N events; cal: those of N_cal < N events, whose bias against
+    samples gives B at x = k / (N/2) (bias_curve, bias_bound). Assumes the bias depends on k/N only.
+    """
+    a, sem = local_exponents(samples, ks)
+    B = bias_bound(*bias_curve(cal, samples), ks / samples.shape[1])
+    return a, np.hypot(sem, B), sem, B
