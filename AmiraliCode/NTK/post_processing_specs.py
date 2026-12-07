@@ -97,8 +97,33 @@ def tail_sum(p):
     return np.cumsum(p[::-1])[::-1]
 
 
+def fit_r(lam, T, k_min=50, k_max=1000):
+    """(r, ln B) of sqrt(T(k)) = B lambda_k^r on k_min <= k <= k_max: the least-squares line through
+    the points (ln lambda_k, ln sqrt(T(k))), one point per k. lam[0] is lambda_1, T[0] is T(1)."""
+    k = slice(k_min - 1, k_max)
+    return tuple(np.polyfit(np.log(lam[k]), 0.5 * np.log(T[k]), 1))
+
+
 def local_r(lam, T, k):
-    """r(k): the slope of the least-squares line through the points (ln lambda_k', ln sqrt(T(k')))
-    over k's window, k/sqrt2 <= k' <= sqrt2 k. lam[0] is lambda_1, T[0] is T(1)."""
-    w = window(k) - 1
-    return np.polyfit(np.log(lam[w]), 0.5 * np.log(T[w]), 1)[0]
+    """r(k): r of fit_r over k's window, k/sqrt2 <= k' <= sqrt2 k."""
+    w = window(k)
+    return fit_r(lam, T, w[0], w[-1])[0]
+
+
+def tail_samples(spec_dir, N, depth=4):
+    """T_{s,k}(N) = tail_sum of sample s's lambda_k(N) (the random target, p_k = lambda_k): shape (SAMPLES, N)."""
+    return np.array([tail_sum(x) for x in load_spectra(spec_dir, N, depth)])
+
+
+def richardson_tails(spec_dir, N, depth=4):
+    """T^inf_{s,k} = 2 T_{s,k}(N) - T_{s,k}(N/2) of each sample: shape (SAMPLES, N/2)."""
+    return 2 * tail_samples(spec_dir, N, depth)[:, : N // 2] - tail_samples(spec_dir, N // 2, depth)
+
+
+def local_rs(lam_samples, T_samples, ks):
+    """r(k) of the mean of the samples (rows of lam_samples and T_samples), and the SEM of the
+    per-sample r(k): two arrays, one value per centre in ks."""
+    lam, T = lam_samples.mean(axis=0), T_samples.mean(axis=0)
+    r = np.array([local_r(lam, T, k) for k in ks])
+    r_s = np.array([[local_r(l, t, k) for k in ks] for l, t in zip(lam_samples, T_samples)])
+    return r, r_s.std(axis=0, ddof=1) / np.sqrt(len(r_s))
