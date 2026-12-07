@@ -84,3 +84,18 @@ def trust_fraction(lam_cal, lam_ref):
     ks, ub = u_bar(lam_cal, lam_ref)
     up = np.flatnonzero((ub[:-1] < 0) & (ub[1:] >= 0))
     return ks[up[-1] + 1] / len(lam_cal) if len(up) else np.nan
+
+
+def local_exponent(lam, k):
+    """a(k): alpha of lam over k's window, k/sqrt2 <= k' <= sqrt2 k (fit_alpha on window(k))."""
+    w = window(k)
+    return fit_alpha(lam, w[0], w[-1])[0]
+
+
+def local_exponents(samples, ks):
+    """a(k) of the mean of the samples (rows of samples), and the SEM of the per-sample a(k):
+    two arrays, one value per centre in ks."""
+    mean = samples.mean(axis=0)
+    a = np.array([local_exponent(mean, k) for k in ks])
+    a_s = np.array([[local_exponent(x, k) for k in ks] for x in samples])
+    return a, a_s.std(axis=0, ddof=1) / np.sqrt(len(samples))
