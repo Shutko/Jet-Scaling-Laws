@@ -160,25 +160,31 @@ def load_spectra(spec_dir, N, depth=4):
     return np.stack([np.load(Path(spec_dir) / f"L{depth}_N{N}_s{s}.npy") for s in range(SAMPLES)])
 
 
-def spectrum_mean(spec_dir, N, depth=4):
+def spectrum_mean(spec_dir, N, depth=4, relative=False):
     """Mean over the samples of lambda_k(N), and its SEM: two arrays of shape (N,).
 
     SEM = (standard deviation over the samples, with 1/(S - 1)) / sqrt(S), S = SAMPLES.
+    relative=True: each sample's lambda_k divided by its own lambda_1 first, so the SEM of
+    lambda_k / lambda_1 includes lambda_1's scatter.
     """
     lam = load_spectra(spec_dir, N, depth)
+    if relative:
+        lam = lam / lam[:, :1]
     return lam.mean(axis=0), lam.std(axis=0, ddof=1) / np.sqrt(len(lam))
 
 
-def richardson_mean(spec_dir, N, depth=4):
+def richardson_mean(spec_dir, N, depth=4, relative=False):
     """Mean over the samples of lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2), and its
     SEM: two arrays of shape (N/2,), k = 1, ..., N/2.
 
     lambda_{s,k}(N/2) is sample s's half. If lambda_k(N) = lambda_k + c_k / N + O(1/N^2), then
-    lambda^inf = lambda_k + O(1/N^2): the 1/N term cancels. SEM as in spectrum_mean.
+    lambda^inf = lambda_k + O(1/N^2): the 1/N term cancels. SEM and relative as in spectrum_mean.
     """
     lam = load_spectra(spec_dir, N, depth)[:, : N // 2]
     lam_half = load_spectra(spec_dir, N // 2, depth)
     lam_inf = 2 * lam - lam_half
+    if relative:
+        lam_inf = lam_inf / lam_inf[:, :1]
     return lam_inf.mean(axis=0), lam_inf.std(axis=0, ddof=1) / np.sqrt(len(lam_inf))
 
 
