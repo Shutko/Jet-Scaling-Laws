@@ -80,11 +80,24 @@ def efps_shower(final_p, final_M, D):
     return out
 
 
+def efps_files(paths, M, D):
+    """paths: event files from gen_Zqq.py; M: the snapshot's multiplicity, or None for the end of
+    the shower. Returns the features of every file, stacked in the order of paths."""
+    blocks = []
+    for path in paths:
+        data = np.load(path)
+        if M is None:
+            blocks.append(efps_shower(data["final_p"], data["final_M"], D))
+        else:
+            blocks.append(efps_chunked(data[f"snap{M - 2}_p"], D))
+    return np.concatenate(blocks)
+
+
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--events", required=True)
+    parser.add_argument("--events", nargs="+", required=True)
     parser.add_argument("--M", type=int)
     parser.add_argument("--shower", action="store_true")
     parser.add_argument("--D", type=int, default=20)
@@ -92,13 +105,10 @@ if __name__ == "__main__":
     parser.add_argument("--out-dir", default=Path(__file__).parent.parent / "data" / "features")
     a = parser.parse_args()
     assert (a.M is None) == a.shower, "give exactly one of --M and --shower"
-    data = np.load(a.events)
-    if a.shower:
-        X = efps_shower(data["final_p"], data["final_M"], a.D)
-    else:
-        X = efps_chunked(data[f"snap{a.M - 2}_p"], a.D)
-    name = a.name or Path(a.events).stem + ("_shower" if a.shower else f"_M{a.M}")
-    out = Path(a.out_dir) / f"EFP{a.D}_{name}.npy"
+    assert a.name or len(a.events) == 1, "give --name for several event files"
+    X = efps_files(a.events, a.M, a.D)
+    name = (a.name or Path(a.events[0]).stem) + ("_shower" if a.shower else f"_M{a.M}")
+    out = Path(a.out_dir) / f"efpV3D{a.D}" / f"{name}.npy"
     out.parent.mkdir(parents=True, exist_ok=True)
     np.save(out, X)
     print(out, X.shape)
