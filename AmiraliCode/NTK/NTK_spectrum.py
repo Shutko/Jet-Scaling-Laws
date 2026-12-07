@@ -155,6 +155,33 @@ def save_spectra(path, N, s, depth=4, threads=1):
         print(out)
 
 
+def load_spectra(spec_dir, n, depth=4):
+    """lambda_k(n) of the SAMPLES samples of size n saved in spec_dir: shape (SAMPLES, n), row s = sample s."""
+    return np.stack([np.load(Path(spec_dir) / f"L{depth}_N{n}_s{s}.npy") for s in range(SAMPLES)])
+
+
+def spectrum_mean(spec_dir, N, depth=4):
+    """Mean over the samples of lambda_k(N), and its SEM: two arrays of shape (N,).
+
+    SEM = (standard deviation over the samples, with 1/(S - 1)) / sqrt(S), S = SAMPLES.
+    """
+    lam = load_spectra(spec_dir, N, depth)
+    return lam.mean(axis=0), lam.std(axis=0, ddof=1) / np.sqrt(len(lam))
+
+
+def richardson_mean(spec_dir, N, depth=4):
+    """Mean over the samples of lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2), and its
+    SEM: two arrays of shape (N/2,), k = 1, ..., N/2.
+
+    lambda_{s,k}(N/2) is sample s's half. If lambda_k(N) = lambda_k + c_k / N + O(1/N^2), then
+    lambda^inf = lambda_k + O(1/N^2): the 1/N term cancels. SEM as in spectrum_mean.
+    """
+    lam = load_spectra(spec_dir, N, depth)[:, : N // 2]
+    lam_half = load_spectra(spec_dir, N // 2, depth)
+    lam_inf = 2 * lam - lam_half
+    return lam_inf.mean(axis=0), lam_inf.std(axis=0, ddof=1) / np.sqrt(len(lam_inf))
+
+
 if __name__ == "__main__":
     import argparse
     import os
