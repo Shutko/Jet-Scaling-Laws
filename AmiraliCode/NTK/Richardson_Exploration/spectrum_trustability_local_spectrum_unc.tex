@@ -1,0 +1,373 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm,top=2cm,bottom=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{xcolor}
+\usepackage[colorlinks,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+% Supporting blocks (reasons, remarks, checks): right after what they support, indented, smaller type.
+\newenvironment{support}{\begin{list}{}{\leftmargin=1.6em\rightmargin=0pt\topsep=3pt\itemsep=2pt\parsep=2pt}\small\item[]}{\end{list}}
+\newcommand{\res}{\textbf{Result (numerical).}\ }
+\newcommand{\pth}[1]{\nolinkurl{#1}}
+\newcommand{\Ncal}{N_{\rm cal}}
+\newcommand{\Nref}{N_{\rm ref}}
+\newcommand{\ncal}{n_{\rm cal}}
+\newcommand{\nref}{n_{\rm ref}}
+\newcommand{\lhat}{\hat\lambda^\infty}
+\DeclareMathOperator{\sd}{sd}
+\DeclareMathOperator{\se}{se}
+\DeclareMathOperator{\SEM}{SEM}
+\setlist{topsep=3pt,itemsep=2pt}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.8}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+
+\title{\vspace{-1.2cm}How far a Richardson NTK spectrum can be trusted,\\ and the uncertainty of its local exponents}
+\author{Author: Claude (Anthropic), for Amir, 2026-12-07}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-3em}
+
+\section{What this note records}
+
+This note records what we found on two questions about the Richardson-extrapolated NTK spectrum: up to which rank $k$ it can be trusted, and how uncertain its local exponents are beyond the scatter between samples.
+On 2026-12-07 Amir tabled both (``no need for calibration samples at all. I will come back to this later'').
+Until then, a spectrum of $N$ events is trusted for $k \le N/30$ (\texttt{TRUST = 1/30} in \pth{NTK/post_processing_specs.py}), and no calibration samples are needed.
+Everything on the two questions lives in \pth{NTK/Richardson_Exploration/}: the module \pth{richardson_exploration.py}, its notebook, the figures and this note.
+All results below are numerical (rules applied to computed spectra); none is proved.
+
+\section{The objects}
+
+This section defines the spectra, the rank fraction, the local exponent and the two sample sizes that the rest of the note compares.
+
+\paragraph{Data.}
+The events are PYTHIA $e^+e^-\to\gamma^*/Z\to q\bar q$ at $\sqrt s = m_Z$ with a final-state parton shower, kept at exactly $M = 3$ final partons.
+Each event is described by the 337 \emph{efpV3D20} features: the leafless prime energy flow polynomials (EFPs) with at most 3 vertices and at most 20 edges (efp's EFP20).
+The kernel $K$ is the neural tangent kernel (NTK) of a depth-4 ReLU network on these features.
+For each $N \in \{1000,\ 3000,\ 10{,}000,\ 80{,}000\}$ and each sample index $s = 0,\dots,9$ there is a sample of $N$ events and a separate sample of $N/2$ events.
+
+\paragraph{Eigenvalues.}
+For a sample of $N$ events $x_1,\dots,x_N$, $\lambda_k(N)$ is the $k$-th largest eigenvalue of the $N\times N$ matrix $K(x_i,x_j)/N$.
+The factor $1/N$ makes $\lambda_k(N)$ an estimate of $\lambda_k$, the $k$-th eigenvalue of the kernel's integral operator over the event density.
+$\lambda_{s,k}(N)$ is the eigenvalue of sample $s$, and $\lambda_{s,k}(N/2)$ that of the half-size sample with the same index $s$.
+
+\paragraph{Richardson spectrum.}
+For each sample, and then averaged over the 10 samples,
+\begin{equation}
+\lambda^\infty_{s,k}(N) := 2\lambda_{s,k}(N) - \lambda_{s,k}(N/2), \qquad \lhat_k(N) := \frac{1}{10}\sum_{s=0}^{9} \lambda^\infty_{s,k}(N), \qquad k = 1,\dots,N/2 .
+\end{equation}
+\begin{support}
+\textit{Why.} Suppose that at fixed $k$, $\lambda_k(N) = \lambda_k + b_k/N + O(1/N^2)$, with $b_k$ an unknown coefficient.
+Then $2\lambda_k(N) - \lambda_k(N/2) = 2\lambda_k + 2b_k/N - \lambda_k - 2b_k/N + O(1/N^2) = \lambda_k + O(1/N^2)$: the $1/N$ term cancels.
+What is left is a bias at ranks $k$ comparable with $N$; the rest of the note is about that bias.
+\end{support}
+
+\paragraph{Rank fraction.}
+$x := k/(N/2)$ is the rank as a fraction of $N/2$, the largest rank of the Richardson spectrum.
+The default trust $k \le N/30$ is $x \le 1/15 \approx 0.067$.
+
+\paragraph{Assumption (S).}
+The bias of $\lhat_k(N)$, relative to $\lambda_k$, and the bias of its local exponents depend on $k$ and $N$ only through $x$.
+So a bias measured at a small size $\Ncal$ at rank fraction $x$ holds at any $N$ at the same $x$, that is at rank $k = xN/2$.
+
+\paragraph{Calibration and reference.}
+$\Nref = 80{,}000$: its Richardson spectrum stands in for the true spectrum $\lambda_k$.
+$\Ncal$: a smaller size; how its Richardson spectrum departs from the reference, as a function of $x$, measures the bias.
+We use $\Ncal = 3000$ for the trust rules (Section~\ref{sec:trust}) and $\Ncal = 10{,}000$ for the bias bound (Section~\ref{sec:unc}).
+$\ncal$ and $\nref$ are the numbers of calibration and reference samples, indexed by $i$ and $i'$; on our set $\ncal = \nref = 10$.
+
+\paragraph{Windows and centres.}
+For a real $k > 0$, the window of $k$ is $W(k) := \{k' \in \mathbb Z : k/\sqrt2 \le k' \le \sqrt2\,k\}$, a factor 2 wide in rank.
+The centres of a spectrum with $J$ values are real numbers $k$ from 3 to $J/\sqrt2$, spaced geometrically, 1000 per decade.
+Every rule below is evaluated at every centre; at small $k$ neighbouring centres have the same window.
+
+\paragraph{Local exponent.}
+For a decreasing spectrum $\mu_1 \ge \mu_2 \ge \dots$, $a(k;\mu)$ is minus the slope of the least-squares line through the points $(\ln k', \ln\mu_{k'})$, $k' \in W(k)$.
+If $\mu_{k'} = A\,k'^{-\alpha}$ on the window, then $a(k;\mu) = \alpha$.
+We write $a_N(k) := a(k;\lhat(N))$ for the local exponent of the mean spectrum, and $a_{N,s}(k) := a(k;\lambda^\infty_s(N))$ for that of sample $s$.
+
+\paragraph{Pair standard error.}
+Some rules compare every calibration sample $i$ with every reference sample $i'$.
+For a quantity $q_{ii'}$ defined for each pair,
+\begin{equation}\label{eq:se}
+\se[q] := \sqrt{\frac{\sd_i\big(\bar q_{i\cdot}\big)^2}{\ncal} + \frac{\sd_{i'}\big(\bar q_{\cdot i'}\big)^2}{\nref}} ,
+\end{equation}
+where $\bar q_{i\cdot}$ is the mean over $i'$ at fixed $i$, $\bar q_{\cdot i'}$ the mean over $i$ at fixed $i'$, and $\sd$ the sample standard deviation (with $1/(n-1)$).
+\begin{support}
+\textit{Why.} The calibration and reference samples are independent, so their contributions to the error of the mean over pairs add in quadrature. Each term is the standard error of that mean from one side.
+\end{support}
+
+\section{Up to which rank a Richardson spectrum is trusted}\label{sec:trust}
+
+This section defines three rules that read a trusted range off a calibration spectrum, gives each rule's answer on our set, and says how each behaves on 174 other data sets.
+
+Each rule finds a rank $k^*(\Ncal)$ by comparing the Richardson spectrum of $\Ncal = 3000$ events (centres of $J = 1500$) with that of $\Nref = 80{,}000$, and sets
+\begin{equation}
+x^* := \frac{k^*(\Ncal)}{\Ncal/2}, \qquad k^*(N) := x^*\,\frac N2 .
+\end{equation}
+By assumption (S), a Richardson spectrum of $N$ events is then trusted for $k \le k^*(N)$.
+
+The 174 other sets are the depth-4 NTK sets of efp's Yoni Tests (L26 \emph{the slow approach to the tail law in many dimensions}, task 5 \emph{KRR reach}): $Z\to q\bar q$ and uniform phase space at fixed $M$, showers, a $\gamma^*/Z$ energy scan from 117 to 2000~GeV, $t\bar t$, Gaussian stand-ins of these, and other feature sets.
+They have $\ncal = 11$ (6 for showers and mixtures of $M$) and $\nref = 2$ (8 for uniform phase space at $M = 3$ with EFP20), and their events are separate from ours.
+
+\subsection{The spike rule}
+
+\paragraph{Definition.}
+\begin{equation}
+u_k := \frac{\lhat_k(\Ncal)}{\lhat_k(\Nref)} - 1, \quad k = 1,\dots,\Ncal/2, \qquad \bar u(k) := \text{mean of } u_{k'} \text{ over } k' \in W(k) .
+\end{equation}
+$k^*(\Ncal)$ is the centre right after the last centre at which $\bar u$ turns from negative to non-negative.
+\begin{support}
+\textit{Why.} At small $k$ the calibration spectrum sits slightly below the reference, by about 1.5\% on our set ($\bar u < 0$); then it bends up steeply (Figure~\ref{fig:ours}, top).
+The last upward turn of $\bar u$ marks where that rise starts.
+Amir's notebook: ``spectrum acceptable till spike in moving avg diff of 3000 spectrum $-$ 80k spectrum''.
+\end{support}
+
+\res On our set, $x^* = 0.059$: $k^*(3000) = 89$ and $k^*(80{,}000) = 2379$.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.64\textwidth]{figures/slope_rule_Zqq_mZ_M3.png}
+\caption{The spike rule and the slope rule on our set. Top: $r_k = \ln(1 + u_k)$, the log of the ratio of the two mean Richardson spectra, and its window mean. Bottom: the window slope $s(k)$ with its band $\pm\sigma_s(k)$ (Section~\ref{sec:slope}). The dash-dotted line is the spike rule's $k^*(3000) = 89$, the dotted line the slope rule's $k^*(3000) = 167$.}
+\label{fig:ours}
+\end{figure}
+
+\paragraph{On the 174 sets.}
+The rule's answer cannot be read as a trusted range in three cases, flagged in the table \pth{xstar_table.tsv}:
+\begin{itemize}
+\item[\textbf{n}] $\bar u$ never turns from negative to non-negative, so there is no $x^*$: 25 sets.
+\item[\textbf{h}] The last turn is at $k^* < 20$: it is set by the top few eigenvalues, not by the rise: 24 sets.
+\item[\textbf{z}] $\bar u$ is not negative before the turn (its median over $5 \le k \le k^*/2$ is $\ge 0$), so the turn sits on a $\bar u$ that hovers around 0 and its place is noise: 22 sets.
+\end{itemize}
+The other 103 sets are clean; their median $x^*$ is 0.07, and their range 0.01 to 0.34.
+Figure~\ref{fig:flags} shows three n sets and three z sets.
+\begin{support}
+\textit{Caveat.} Leaving out one calibration sample at a time, the jackknife standard error of $x^*$ has a median of 0.03 over the 149 sets that have an $x^*$ (\pth{jackknife.json}). So the second decimal of $x^*$ is not reliable.
+For example, on the Yoni Tests $Z\to q\bar q$, $M = 3$ set (same process and features as ours, other events) the rule gives 0.12, against 0.06 on ours.
+
+\textit{Remark.} The rule needs $\bar u < 0$ before the rise. A calibration spectrum that sits above the reference at small $k$ gives an n or z set (Figure~\ref{fig:flags}, top row), although a constant factor between the spectra changes no local exponent.
+\end{support}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/u_and_ubar_n_z_examples.png}
+\caption{Flags of the spike rule on six Yoni Tests sets: three with no upward turn of $\bar u$ (n, top) and three whose turn sits on a $\bar u$ hovering around 0 (z, bottom). Band: $\pm1$ standard error of $\bar u$ (delete-one jackknife over the calibration samples and over the reference samples, in quadrature). The vertical axis is linear between $-0.01$ and $0.01$ and logarithmic beyond.}
+\label{fig:flags}
+\end{figure}
+
+\subsection{The \texorpdfstring{$u > 1$}{u > 1} SE rule}
+
+\paragraph{Definition.}
+For each pair, $\bar u_{ii'}(k)$ is the mean over $k' \in W(k)$ of $\lambda^\infty_{i,k'}(\Ncal)/\lambda^\infty_{i',k'}(\Nref) - 1$, and ${\rm SE}_u(k) := \se[\bar u_{ii'}(k)]$ by \eqref{eq:se}.
+$k^*(\Ncal)$ is the centre right after the last centre with $|\bar u(k)| \le {\rm SE}_u(k)$.
+\begin{support}
+\textit{Why.} This is the rule of Amir's notebook: the trusted range ends where $\bar u$ leaves its one-standard-error band for good.
+\end{support}
+
+\res On our set, $x^* = 0.128$ ($k^*(3000) = 193$).
+On the 174 sets it is defined in 173 (in the 397~GeV uniform shower, $\bar u$ is never inside its band), with median 0.09.
+On all 103 clean sets of the spike rule it is at least the spike rule's $x^*$.
+\begin{support}
+\textit{Weakness.} In 29 sets it gives $x^* \le 0.03$, and all 29 are n, h or z sets of the spike rule.
+There $|\bar u|$ stays above its standard error from small $k$ on (an offset, as in Figure~\ref{fig:flags}, top row), so the rule stops almost at once, although a constant factor between the spectra drops out of every local exponent.
+\end{support}
+
+\subsection{The slope rule}\label{sec:slope}
+
+\paragraph{Definition.}
+$r_k := \ln\big(\lhat_k(\Ncal)/\lhat_k(\Nref)\big)$, and $s(k)$ is the slope of the least-squares line through the points $(\ln k', r_{k'})$, $k' \in W(k)$.
+A least-squares slope is linear in the data, so
+\begin{equation}
+s(k) = a_{\Nref}(k) - a_{\Ncal}(k) .
+\end{equation}
+Its error: for each pair, $s_{ii'}(k) := a_{\Nref,i'}(k) - a_{\Ncal,i}(k)$, and $\sigma_s(k) := \se[s_{ii'}(k)]$ by \eqref{eq:se}.
+$k^*(\Ncal)$ is the centre right after the last centre with $|s(k)| \le \sigma_s(k)$, counting only the centres before the first one with $|s| > 15\,\sigma_s$ (the patch below).
+There is no $x^*$ if no counted centre has $|s| \le \sigma_s$, or if the last centre has it.
+\begin{support}
+\textit{Why.} A constant factor between the two spectra shifts $r_k$ but not its slope. So $s(k)$ sees only what changes a local exponent, which is what we use the spectrum for.
+\end{support}
+
+\res On our set, $x^* = 0.111$ ($k^*(3000) = 167$), with or without the patch; before $k^*$, $|s|$ is at most $2.8\,\sigma_s$.
+With $2\sigma_s$ in place of $\sigma_s$, $x^* = 0.12$.
+
+\paragraph{Late zero crossings, and the patch.}
+Without the patch, in 47 of the 174 sets $s$ leaves its band by far (at least $21\,\sigma_s$) and then crosses zero again much later, on the far side of a bump like the one at $k \approx 500$ in Figure~\ref{fig:ours}.
+The unpatched rule takes that late crossing: the median $x^*$ of these 47 sets is 0.48 unpatched (over the 45 that have one) and 0.06 patched.
+They are the $Z\to q\bar q$ sets at fixed $M = 4$ to 8 (22), the $\gamma^*/Z$ energy scan (13), the 91~GeV $Z$ shower with its feature variants (10) and the two $t\bar t$ sets.
+The patch (Amir, 2026-12-07: ``if we get too far that's bad'') counts only the centres before the first one with $|s| > {\rm far}\cdot\sigma_s$.
+\begin{support}
+\textit{Why ${\rm far} = 15$.} Before the unpatched $k^*$, the largest $|s|/\sigma_s$ is at most 10.0 in the other 127 sets (median 3.3), and at least 21.1 in the 47 with a late crossing; 15 sits in that gap.
+
+\textit{Why not 5.} With ${\rm far} = 5$, single blips at small $k$, where $\sigma_s$ rests on only 2 reference samples, cut the range: 6 sets got $k^* < 20$, and 10 sets without a late crossing changed.
+
+\textit{Check.} With ${\rm far} = 15$, the patch changes exactly the 47 sets with a late crossing; every set has an $x^*$; the median is 0.07, the range 0.02 to 0.34.
+\end{support}
+
+\subsection{The three rules side by side}
+
+Table~\ref{tab:rules} lists the three rules' $x^*$ on our set and on representative Yoni Tests sets; all 174 are in the tables listed in the Sources.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+set & $\ncal + \nref$ & spike & $u > 1$ SE & slope (patched) \\
+\midrule
+ours: $Z\to q\bar q$, $M = 3$ (efpV3D20) & $10 + 10$ & 0.06 & 0.13 & 0.11 \\
+$Z\to q\bar q$, $M = 3$ & $11 + 2$ & 0.12 & 0.15 & 0.12 \\
+$Z\to q\bar q$, $M = 4$ & $11 + 2$ & 0.09 & 0.10 & 0.07 (0.53) \\
+$Z\to q\bar q$, $M = 6$ & $11 + 2$ & 0.09\,z & 0.11 & 0.08 (0.56) \\
+$Z\to q\bar q$ shower, 91~GeV & $6 + 2$ & 0.08 & 0.10 & 0.06 (0.60) \\
+$\gamma^*/Z\to q\bar q$ shower, 1000~GeV & $6 + 2$ & n & 0.03 & 0.07 (0.39) \\
+$t\bar t$, stable tops, $M = 3$ & $11 + 2$ & 0.05 & 0.06 & 0.04 (0.29) \\
+uniform phase space, $M = 3$ & $11 + 8$ & 0.13 & 0.17 & 0.33 \\
+uniform phase space, $M = 5$ & $11 + 2$ & 0.01\,h & 0.07 & 0.09 \\
+uniform phase space, $M = 8$ & $11 + 2$ & n & 0.01 & 0.09 \\
+uniform shower ($M$ from the $Z$ shower) & $6 + 2$ & n & 0.01 & 0.03 \\
+Gaussian stand-in of $Z\to q\bar q$, $M = 3$ & $11 + 2$ & 0.07 & 0.09 & 0.07 \\
+uniform phase space, $M = 3$, EFP5 features & $11 + 2$ & 0.09\,z & 0.26 & 0.31 \\
+\midrule
+median over the Yoni Tests sets & & 0.07 & 0.09 & 0.07 \\
+\bottomrule
+\end{tabular}
+\caption{$x^*$ of the three rules ($\Ncal = 3000$, $\Nref = 80{,}000$), to two decimals. Features EFP20 unless stated. Spike: n, h, z are the flags of the spike rule. Slope: in brackets, the unpatched $x^*$ of sets with a late zero crossing. Medians over the 103 clean sets (spike), the 173 sets with an $x^*$ ($u > 1$ SE) and all 174 (slope). The Gaussian stand-in has the covariance of the $Z\to q\bar q$ features.}
+\label{tab:rules}
+\end{table}
+
+On the 31 clean $Z\to q\bar q$ sets at fixed $M$, the three rules differ by at most 0.05, with a median spread of 0.03, the jackknife error of $x^*$.
+They part in three places: where the spike rule is flagged; where the $u > 1$ SE rule stops at once on an offset; and on uniform phase space at $M = 3$, where the slope rule trusts about 2 to 3 times further than the spike rule in the clean sets.
+The default $k \le N/30$ ($x \le 0.067$) sits near the spike rule's median.
+
+\section{The uncertainty of a local exponent}\label{sec:unc}
+
+This section defines an uncertainty for $a_N(k)$ that adds a bound on its bias to the scatter between samples, gives its values on our set at $N = 80{,}000$, and reports how often it covers the truth in tests.
+
+\subsection{The SEM}
+\begin{equation}
+\SEM(k) := \frac{\sd_s\big(a_{N,s}(k)\big)}{\sqrt{10}} .
+\end{equation}
+It measures the scatter between samples only. A bias shared by all samples of size $N$ (what the Richardson step leaves) is invisible to it.
+
+\subsection{The bias bound}
+The calibration is $\Ncal = 10{,}000$; the reference is the spectrum itself, $N = 80{,}000$.
+
+\paragraph{Definition.}
+At the centres $k$ of $\Ncal/2 = 5000$, for each pair,
+\begin{equation}
+\delta_{ii'}(k) := a_{\Ncal,i}(k) - a_{N,i'}(k),
+\end{equation}
+then averaged over the centres $k'$ with $k/\sqrt2 \le k' \le \sqrt2\,k$ (kept only for $k$ whose whole range lies among the centres).
+As functions of $x = k/(\Ncal/2)$, $\bar\delta(x)$ is the mean of $\delta_{ii'}$ over the 100 pairs and $\se_\delta(x) := \se[\delta_{ii'}]$ by \eqref{eq:se}. Then
+\begin{equation}\label{eq:B}
+B(x) := \min_{x' \ge x}\Big[\,|\bar\delta(x')| + \se_\delta(x')\,\Big], \qquad \sigma_a(k) := \sqrt{\SEM(k)^2 + B\big(k/(N/2)\big)^2} .
+\end{equation}
+$B$ is interpolated linearly in $\ln x$ between the calibration's values of $x$.
+Below the smallest of them ($x = 8.5\times10^{-4}$, that is $k < 34$ at $N = 80{,}000$), $B$ keeps its value there, as the min gives; above the largest, $B$ is undefined.
+\begin{support}
+\textit{Why $\bar\delta$ measures the bias.} By assumption (S), the bias of $a_{\Ncal}$ at $x$ is the bias of $a_N$ at the same $x$.
+At the same rank $k$, the reference sits at rank fraction $x\,\Ncal/N = x/8$, where its own bias is no larger if the bias does not grow as $x$ shrinks.
+So $\bar\delta(x)$ is the bias at $x$ minus a bias at $x/8$ that is no larger.
+
+\textit{Why $|\bar\delta| + \se_\delta$.} It bounds the size of the bias at one standard error, whatever the sign of $\bar\delta$. (Amir's notebook writes $|\tilde\delta + \widetilde{\rm se}|$; the code uses $|\bar\delta| + \se_\delta$.)
+
+\textit{Why the min.} It assumes that the bias does not grow as $x$ shrinks (Amir's notebook: ``min bc we're assuming |bias| grows with $x$''). Without it, $B$ at small $x$ is the calibration's noise: on the uniform-phase-space $M = 3$ set at $N = 80{,}000$, $B$ without the min is 0.03 at $x = 0.002$ and 0.01 at $x = 0.01$; with it, 0.0024 up to $x = 0.06$.
+\end{support}
+
+\subsection{On our set}
+
+\res Table~\ref{tab:a} and Figure~\ref{fig:halo}: at $N = 80{,}000$, $B$ is 0.005 to 0.006 at every $k$ from 50 to $k^*(80{,}000) = 2379$ (the spike rule's), above the SEM (0.001 to 0.005). So $\sigma_a$ is typically about twice the SEM (median ratio 2.3).
+The changes of $a_N(k)$ across $k$, from 1.60 at $k = 50$ to 1.54 between $k = 100$ and 1000 and 1.49 at $k = 2000$, are many times $\sigma_a$.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}rcccccc@{}}
+\toprule
+$k$ & 50 & 100 & 200 & 500 & 1000 & 2000 \\
+\midrule
+$a_N(k) \pm \sigma_a$ & $1.601 \pm 0.006$ & $1.541 \pm 0.006$ & $1.541 \pm 0.006$ & $1.547 \pm 0.005$ & $1.540 \pm 0.006$ & $1.492 \pm 0.006$ \\
+SEM & 0.003 & 0.003 & 0.003 & 0.002 & 0.002 & 0.002 \\
+$B$ & 0.005 & 0.005 & 0.005 & 0.005 & 0.006 & 0.006 \\
+\bottomrule
+\end{tabular}
+\caption{Local exponents of the mean Richardson spectrum of our set at $N = 80{,}000$, with the bias bound from $\Ncal = 10{,}000$.}
+\label{tab:a}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.6\textwidth]{figures/halo_both_overlaid.png}
+\caption{$a_N(k)$ of our set at $N = 80{,}000$ with two bands: $\pm\SEM$ (inner) and $\pm B$ (outer), for $50 \le k \le k^*(80{,}000) = 2379$.}
+\label{fig:halo}
+\end{figure}
+
+\begin{support}
+\textit{Remark: the fit error.} The formal standard error of the least-squares slope in one window, on the mean spectrum, is larger than $\sigma_a$ for $k \lesssim 100$, where a window holds few ranks, and far smaller beyond (\pth{figures/halo_fitErr_and_sigma_overlaid.png}). It is not used: it measures how far one window's points lie from a straight line, not how much the spectrum moves between samples or with $N$.
+\end{support}
+
+
+\subsection{Coverage tests}
+
+\paragraph{The test.}
+Treat $N = 10{,}000$ as the spectrum and $N = 1000$ as its calibration (a size ratio of 10, close to $80{,}000/10{,}000 = 8$), and take $a_{80{,}000}(k)$ as the truth.
+The coverage is the fraction of centres (60 per decade, with $x$ up to the spike rule's $x^*$) at which
+\begin{equation}
+\big|a_{80{,}000}(k) - a_{10{,}000}(k)\big| \le \sqrt{\sigma_a(k)^2 + \SEM_{80{,}000}(k)^2} ,
+\end{equation}
+where $\sigma_a$ is that of the $10{,}000$ spectrum (its SEM over the 10 samples of 10,000, and $B$ from the 1000 calibration against them) and $\SEM_{80{,}000}$ is the truth's own SEM.
+A band of one Gaussian standard deviation would cover 68\%.
+
+\res On our set (120 centres, $x \le 0.059$): 83\% with $\sigma_a$, against 53\% with the SEM alone.
+On the uniform-phase-space $M = 3$ set (EFP20, 11 calibration and 8 reference samples, $x \le 0.128$), for (spectrum, calibration) = $(10{,}000, 1000)$, $(10{,}000, 3000)$ and $(6000, 1000)$: 96\%, 72\% and 97\% with $\sigma_a$, against 55\%, 48\% and 77\% with the SEM alone.
+So the SEM alone covers too rarely, and $\sigma_a$ covers about as often as a one-standard-deviation band should, or more.
+\begin{support}
+\textit{Caveat.} Neighbouring centres share most of their windows, so these percentages are not counts of independent tests.
+\end{support}
+
+\subsection{The exponent of a fit range}
+$\alpha$ is minus the slope of the least-squares line through $(\ln k, \ln\lhat_k(80{,}000))$ for $50 \le k \le 1000$ (\texttt{fit\_alpha}).
+\emph{Option 1} carries the recipe over to a fit range.
+The SEM is that of the 10 per-sample fits.
+The bias bound compares fits of the calibration $\Ncal = 10{,}000$ and of the reference over the range scaled to $\Ncal$: the same rank fractions $0.00125 \le x \le 0.025$ (so $6.25 \le k \le 125$), and so the same log-width $\ln 20$.
+
+\res $\alpha = 1.543 \pm 0.002$ (SEM 0.0004, bias bound 0.0024).
+\begin{support}
+\textit{Caveat.} The bias bound was computed once, and its script was not kept. Recomputed with the range ends rounded to whole ranks it is 0.003, so the uncertainty is 0.002 to 0.003.
+
+\textit{Decision} (Amir, 2026-12-07): the recipe is used for local exponents only (``only we have the unc for local exponents'').
+\end{support}
+
+\section{Open questions for later}
+
+Amir leans toward using the deviation of the local exponent against $x = k/(N/2)$, $\delta(x) = a_{\Ncal} - a_{\Nref}$, to set both the uncertainty and the trusted range.
+The pieces exist: $B$ in \eqref{eq:B} is built from $\bar\delta$, and the slope rule's $s(k)$ is $-\delta$ on the mean spectra.
+One rule for both would use one calibration size (now 3000 for the range and 10,000 for $B$). It would need:
+\begin{enumerate}
+\item \textbf{More reference samples.} The reference stands in for the truth, so its own scatter enters $\se_\delta$ and sets the noise at small $k$. The Yoni Tests sets have 2 reference samples, ours 10. On the uniform-phase-space $M = 3$ set, $B$ at $x = 0.01$ falls from 0.0032 with 2 reference samples to 0.0024 with 8.
+\item \textbf{A guard against sign changes.} Where $\bar\delta$ crosses zero, $|\bar\delta|$ is small by chance. The min in $B$ and the slope rule's last crossing both pick up such points; the 47 late zero crossings are one case. A cut like ${\rm far} = 15$, or a smooth fit of $\bar\delta(x)$, would be needed.
+\item \textbf{A check of assumption (S) on our set.} On the uniform-phase-space $M = 3$ set, $\bar\delta$ agrees within about one standard error between $\Ncal$ = 1000, 3000, 6000 and 10,000 for $0.02 \le x \le 0.4$ (numerical); below $x \approx 0.01$ it wiggles by about $\pm0.05$, the size of the reference's own scatter there. This has not been checked on our set.
+\item \textbf{A tolerance.} What size of $|\bar\delta|$ ends the trusted range. Amir's notebook took 0.02 as an upper bound on the bias (``the best thing coming out of it is an upper bound for the bias for these which is 0.02'').
+\end{enumerate}
+
+\section*{Sources}
+\footnotesize\raggedright
+Paths from \pth{efp/}.
+\begin{itemize}[leftmargin=1.2em]
+\item Code: \pth{jsl-amirali/AmiraliCode/NTK/post_processing_specs.py} (Richardson spectra, \texttt{fit\_alpha}, centres, windows, local exponents, \texttt{TRUST}); \pth{jsl-amirali/AmiraliCode/NTK/Richardson_Exploration/richardson_exploration.py} (\texttt{u\_bar}, \texttt{trust\_fraction}: the spike rule; \texttt{bias\_curve}, \texttt{bias\_bound}, \texttt{local\_exponents\_unc}; \texttt{slope\_rule} with ${\rm far} = 15$) and its notebook \pth{Richardson_exploration.ipynb} (Table~\ref{tab:a}, Figure~\ref{fig:ours}).
+\item Spectra: \pth{jsl-amirali/AmiraliCode/data/spectra/efpV3D20/Zqq_mZ_M3/}.
+\item Tables over the 174 sets, in \pth{work/L26-tail-many-dims/krr-reach/yoni-tests/trust-xstar/}: \pth{xstar_table.tsv} (spike rule, flags), \pth{jackknife.json}, \pth{xstar_se_table.tsv} ($u > 1$ SE rule), \pth{xstar_slope_table.tsv} (slope rule unpatched, late crossings), \pth{xstar_slope_patched_table.tsv} (patched); Figure~\ref{fig:flags}: \pth{plot_u_examples.py}. The $u > 1$ SE rule on our set: the rule of \pth{xstar_se.py} applied to our spectra.
+\item The uncertainty recipe and its tests on uniform phase space: \pth{work/L26-tail-many-dims/krr-reach/paper-code/notes.md} (from ``2026-12-06: uncertainty of the local exponent at 80k''), \pth{unc_recipe.py}, \pth{unc_vs_S.py}, \pth{delta_collapse.py}. Figure~\ref{fig:halo} and the fit-error figure: \pth{work/plot-edit/2026-12-07-amiralicode-local-exponent-halos/}.
+\item Decisions and the Option 1 number: \pth{jet-scaling-laws-paper/README.md}, the entry on Amir's AmiraliCode folder.
+\end{itemize}
+
+\end{document}
