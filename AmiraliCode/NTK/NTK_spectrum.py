@@ -10,6 +10,22 @@ def standardizer(X_std):
     return mean, sd
 
 
+N_STD = 1_000_000
+SIZES = (80_000, 10_000, 3_000, 1_000)
+SAMPLES = 10
+
+
+def rows(N, s):
+    """Rows of sample s of size N in the feature file, and of its half-size sample: two slices.
+
+    Rows 0, ..., N_STD - 1 are the standardization set. Then, for each N in SIZES and
+    s = 0, ..., SAMPLES - 1 in that order: N rows (sample s of size N), then N/2 rows (its half).
+    """
+    before = sum(SAMPLES * (n + n // 2) for n in SIZES[: SIZES.index(N)])
+    start = N_STD + before + s * (N + N // 2)
+    return slice(start, start + N), slice(start + N, start + N + N // 2)
+
+
 SW2, SB2 = 2.0, 0.1
 
 
