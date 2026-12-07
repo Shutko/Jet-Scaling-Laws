@@ -63,17 +63,24 @@ def window(c):
     return np.arange(int(np.ceil(c / WINDOW - 1e-9)), int(np.floor(c * WINDOW + 1e-9)) + 1)
 
 
-def trust_fraction(lam_cal, lam_ref):
-    """x* = c* / (N_cal/2): a Richardson spectrum of N events is trusted for j <= x* N/2.
+def u_bar(lam_cal, lam_ref):
+    """The centres c and u_bar(c), the mean of u_k = lam_cal_k / lam_ref_k - 1 over c's window.
 
     lam_cal: the mean Richardson spectrum of N_cal events (N_cal/2 values); lam_ref: that of
-    N_ref >> N_cal events, standing in for the true spectrum. u_j = lam_cal_j / lam_ref_j - 1 is
-    averaged over each centre's window: u_bar(c). c* is the centre right after u_bar's last change
-    of sign from negative to non-negative (the "spike"). Assumes the bias depends on j/N only.
+    N_ref >> N_cal events, standing in for the true spectrum.
     """
     J = len(lam_cal)
     u = lam_cal / lam_ref[:J] - 1
     cs = centres(J)
-    u_bar = np.array([u[window(c) - 1].mean() for c in cs])
-    up = np.flatnonzero((u_bar[:-1] < 0) & (u_bar[1:] >= 0))
-    return cs[up[-1] + 1] / J if len(up) else np.nan
+    return cs, np.array([u[window(c) - 1].mean() for c in cs])
+
+
+def trust_fraction(lam_cal, lam_ref):
+    """x* = c* / (N_cal/2): a Richardson spectrum of N events is trusted for k <= x* N/2.
+
+    c* is the centre right after u_bar's last change of sign from negative to non-negative (the
+    "spike"); lam_cal, lam_ref as in u_bar. Assumes the bias depends on k/N only.
+    """
+    cs, ub = u_bar(lam_cal, lam_ref)
+    up = np.flatnonzero((ub[:-1] < 0) & (ub[1:] >= 0))
+    return cs[up[-1] + 1] / len(lam_cal) if len(up) else np.nan
