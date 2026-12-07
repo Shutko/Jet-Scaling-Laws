@@ -123,6 +123,20 @@ def spectrum(F, depth=4, threads=1, driver="evd"):
     return lam[::-1]
 
 
+def target_power(U, y, centre=True):
+    """p_k = (u_k . y)^2 / N, the target's power in mode k: shape (U.shape[1],).
+
+    U: (N, n) unit eigenvectors u_k of K_ij = K(x_i, x_j) / N as columns, largest lambda_k first;
+    y: (N,) target values y_i = f(x_i) on the same events. phi_k(x_i) = sqrt(N) u_ik has mean
+    square 1 over the events, so (1/N) sum_i phi_k(x_i) y_i = u_k . y / sqrt(N) estimates the
+    integral of phi_k f, and p_k is its square. With all N eigenvectors, sum_k p_k = mean(y^2).
+    centre=True removes y's mean first (as Steven's target_power).
+    """
+    if centre:
+        y = y - y.mean()
+    return (U.T @ y) ** 2 / len(y)
+
+
 def NTKsample_inputFeatures(path, N, s):
     """The inputs of NTK from sample s of size N and of its half, from the feature file at path: two arrays.
 
