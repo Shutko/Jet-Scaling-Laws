@@ -155,9 +155,9 @@ def save_spectra(path, N, s, depth=4, threads=1):
         print(out)
 
 
-def load_spectra(spec_dir, n, depth=4):
-    """lambda_k(n) of the SAMPLES samples of size n saved in spec_dir: shape (SAMPLES, n), row s = sample s."""
-    return np.stack([np.load(Path(spec_dir) / f"L{depth}_N{n}_s{s}.npy") for s in range(SAMPLES)])
+def load_spectra(spec_dir, N, depth=4):
+    """lambda_k(N) of the SAMPLES samples of size N saved in spec_dir: shape (SAMPLES, N), row s = sample s."""
+    return np.stack([np.load(Path(spec_dir) / f"L{depth}_N{N}_s{s}.npy") for s in range(SAMPLES)])
 
 
 def spectrum_mean(spec_dir, N, depth=4):
