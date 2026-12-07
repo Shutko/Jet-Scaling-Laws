@@ -1,0 +1,79 @@
+from pathlib import Path
+
+import numpy as np
+
+from NTK_spectrum import SAMPLES
+
+PER_DECADE, J_MIN, WINDOW = 1000, 3, np.sqrt(2)
+
+
+def load_spectra(spec_dir, N, depth=4):
+    """lambda_k(N) of the SAMPLES samples of size N saved in spec_dir: shape (SAMPLES, N), row s = sample s."""
+    return np.stack([np.load(Path(spec_dir) / f"L{depth}_N{N}_s{s}.npy") for s in range(SAMPLES)])
+
+
+def spectrum_mean(spec_dir, N, depth=4, relative=False):
+    """Mean over the samples of lambda_k(N), and its SEM: two arrays of shape (N,).
+
+    SEM = (standard deviation over the samples, with 1/(S - 1)) / sqrt(S), S = SAMPLES.
+    relative=True: each sample's lambda_k divided by its own lambda_1 first, so the SEM of
+    lambda_k / lambda_1 includes lambda_1's scatter.
+    """
+    lam = load_spectra(spec_dir, N, depth)
+    if relative:
+        lam = lam / lam[:, :1]
+    return lam.mean(axis=0), lam.std(axis=0, ddof=1) / np.sqrt(len(lam))
+
+
+def richardson_samples(spec_dir, N, depth=4):
+    """lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2) of each sample: shape (SAMPLES, N/2)."""
+    lam = load_spectra(spec_dir, N, depth)[:, : N // 2]
+    return 2 * lam - load_spectra(spec_dir, N // 2, depth)
+
+
+def richardson_mean(spec_dir, N, depth=4, relative=False):
+    """Mean over the samples of lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2), and its
+    SEM: two arrays of shape (N/2,), k = 1, ..., N/2.
+
+    lambda_{s,k}(N/2) is sample s's half. If lambda_k(N) = lambda_k + c_k / N + O(1/N^2), then
+    lambda^inf = lambda_k + O(1/N^2): the 1/N term cancels. SEM and relative as in spectrum_mean.
+    """
+    lam_inf = richardson_samples(spec_dir, N, depth)
+    if relative:
+        lam_inf = lam_inf / lam_inf[:, :1]
+    return lam_inf.mean(axis=0), lam_inf.std(axis=0, ddof=1) / np.sqrt(len(lam_inf))
+
+
+def fit_alpha(lam, k_min=50, k_max=1000):
+    """(alpha, ln A) of lambda_k = A k^(-alpha) on k_min <= k <= k_max: the least-squares line
+    through the points (ln k, ln lambda_k), one point per k. lam[0] is lambda_1."""
+    k = np.arange(k_min, k_max + 1)
+    slope, intercept = np.polyfit(np.log(k), np.log(lam[k_min - 1 : k_max]), 1)
+    return -slope, intercept
+
+
+def centres(J, per_decade=PER_DECADE, j_min=J_MIN, window=WINDOW):
+    """Window centres c_i from j_min to J / window, geometrically spaced, per_decade per decade."""
+    I = int(np.log10(J / window / j_min) * per_decade) + 1
+    return np.geomspace(j_min, J / window, I)
+
+
+def window(c):
+    """The indices j with c / WINDOW <= j <= c * WINDOW (the 1e-9 keeps an integer end inside)."""
+    return np.arange(int(np.ceil(c / WINDOW - 1e-9)), int(np.floor(c * WINDOW + 1e-9)) + 1)
+
+
+def trust_fraction(lam_cal, lam_ref):
+    """x* = c* / (N_cal/2): a Richardson spectrum of N events is trusted for j <= x* N/2.
+
+    lam_cal: the mean Richardson spectrum of N_cal events (N_cal/2 values); lam_ref: that of
+    N_ref >> N_cal events, standing in for the true spectrum. u_j = lam_cal_j / lam_ref_j - 1 is
+    averaged over each centre's window: u_bar(c). c* is the centre right after u_bar's last change
+    of sign from negative to non-negative (the "spike"). Assumes the bias depends on j/N only.
+    """
+    J = len(lam_cal)
+    u = lam_cal / lam_ref[:J] - 1
+    cs = centres(J)
+    u_bar = np.array([u[window(c) - 1].mean() for c in cs])
+    up = np.flatnonzero((u_bar[:-1] < 0) & (u_bar[1:] >= 0))
+    return cs[up[-1] + 1] / J if len(up) else np.nan
