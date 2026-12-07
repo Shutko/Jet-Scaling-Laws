@@ -53,34 +53,34 @@ def fit_alpha(lam, k_min=50, k_max=1000):
 
 
 def centres(J, per_decade=PER_DECADE, j_min=J_MIN, window=WINDOW):
-    """Window centres c_i from j_min to J / window, geometrically spaced, per_decade per decade."""
+    """Window centres k from j_min to J / window (real numbers), geometric, per_decade per decade."""
     I = int(np.log10(J / window / j_min) * per_decade) + 1
     return np.geomspace(j_min, J / window, I)
 
 
-def window(c):
-    """The indices j with c / WINDOW <= j <= c * WINDOW (the 1e-9 keeps an integer end inside)."""
-    return np.arange(int(np.ceil(c / WINDOW - 1e-9)), int(np.floor(c * WINDOW + 1e-9)) + 1)
+def window(k):
+    """The indices k' with k / WINDOW <= k' <= k * WINDOW (the 1e-9 keeps an integer end inside)."""
+    return np.arange(int(np.ceil(k / WINDOW - 1e-9)), int(np.floor(k * WINDOW + 1e-9)) + 1)
 
 
 def u_bar(lam_cal, lam_ref):
-    """The centres c and u_bar(c), the mean of u_k = lam_cal_k / lam_ref_k - 1 over c's window.
+    """The centres k and u_bar(k), the mean of u_k' = lam_cal_k' / lam_ref_k' - 1 over k's window.
 
     lam_cal: the mean Richardson spectrum of N_cal events (N_cal/2 values); lam_ref: that of
     N_ref >> N_cal events, standing in for the true spectrum.
     """
     J = len(lam_cal)
     u = lam_cal / lam_ref[:J] - 1
-    cs = centres(J)
-    return cs, np.array([u[window(c) - 1].mean() for c in cs])
+    ks = centres(J)
+    return ks, np.array([u[window(k) - 1].mean() for k in ks])
 
 
 def trust_fraction(lam_cal, lam_ref):
-    """x* = c* / (N_cal/2): a Richardson spectrum of N events is trusted for k <= x* N/2.
+    """x* = k*(N_cal) / (N_cal/2): a Richardson spectrum of N events is trusted for k <= k*(N) = x* N/2.
 
-    c* is the centre right after u_bar's last change of sign from negative to non-negative (the
-    "spike"); lam_cal, lam_ref as in u_bar. Assumes the bias depends on k/N only.
+    k*(N_cal) is the centre right after u_bar's last change of sign from negative to non-negative
+    (the "spike"); lam_cal, lam_ref as in u_bar. Assumes the bias depends on k/N only.
     """
-    cs, ub = u_bar(lam_cal, lam_ref)
+    ks, ub = u_bar(lam_cal, lam_ref)
     up = np.flatnonzero((ub[:-1] < 0) & (ub[1:] >= 0))
-    return cs[up[-1] + 1] / len(lam_cal) if len(up) else np.nan
+    return ks[up[-1] + 1] / len(lam_cal) if len(up) else np.nan
