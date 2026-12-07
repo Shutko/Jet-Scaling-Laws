@@ -87,3 +87,11 @@ def local_exponents(samples, ks):
     a = np.array([local_exponent(mean, k) for k in ks])
     a_s = sample_exponents(samples, ks)
     return a, a_s.std(axis=0, ddof=1) / np.sqrt(len(samples))
+
+
+def tail_sum(p):
+    """T(k) = sum_{j >= k} p_j for k = 1, ..., len(p): shape (len(p),); p[0] is p_1.
+
+    Summed from the last mode up, smallest terms first, so the small tail is not lost in rounding.
+    """
+    return np.cumsum(p[::-1])[::-1]
