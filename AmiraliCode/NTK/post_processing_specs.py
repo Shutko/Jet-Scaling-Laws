@@ -92,10 +92,42 @@ def local_exponent(lam, k):
     return fit_alpha(lam, w[0], w[-1])[0]
 
 
+def sample_exponents(samples, ks):
+    """a(k) of each sample (rows of samples) at the centres ks: shape (samples, len(ks))."""
+    return np.array([[local_exponent(x, k) for k in ks] for x in samples])
+
+
 def local_exponents(samples, ks):
     """a(k) of the mean of the samples (rows of samples), and the SEM of the per-sample a(k):
     two arrays, one value per centre in ks."""
     mean = samples.mean(axis=0)
     a = np.array([local_exponent(mean, k) for k in ks])
-    a_s = np.array([[local_exponent(x, k) for k in ks] for x in samples])
+    a_s = sample_exponents(samples, ks)
     return a, a_s.std(axis=0, ddof=1) / np.sqrt(len(samples))
+
+
+def bias_curve(cal, ref):
+    """The bias of a(k) at N_cal against N_ref, as a function of x = k / (N_cal/2): x, delta_bar, se.
+
+    cal, ref: Richardson samples (rows) of N_cal and of N_ref >> N_cal events, ref standing in for the truth.
+    delta_{s s'}(k) = a(k) of cal sample s - a(k) of ref sample s', at the centres k of N_cal/2, then averaged
+    over the centres k' with k / WINDOW <= k' <= k * WINDOW (only k with that whole range).
+    delta_bar: the mean over the pairs (s, s'); se: its standard error, the SEMs over s and over s' in quadrature.
+    """
+    J = cal.shape[1]
+    ks = centres(J)
+    d = sample_exponents(cal, ks)[:, None, :] - sample_exponents(ref, ks)[None, :, :]
+    inner = (ks >= ks[0] * WINDOW) & (ks <= ks[-1] / WINDOW)
+    d = np.stack([d[:, :, (ks >= k / WINDOW) & (ks <= k * WINDOW)].mean(axis=-1) for k in ks[inner]], axis=-1)
+    se = np.sqrt(d.mean(axis=1).var(axis=0, ddof=1) / len(cal) + d.mean(axis=0).var(axis=0, ddof=1) / len(ref))
+    return ks[inner] / J, d.mean(axis=(0, 1)), se
+
+
+def bias_bound(x_b, delta_bar, se, x):
+    """B(x) = min over x' >= x of |delta_bar(x')| + se(x'), interpolated in ln x at x.
+
+    x_b, delta_bar, se: from bias_curve. Below x_b's range B is its smallest value (the min over all x');
+    above it, NaN. The min assumes the bias does not grow as x shrinks.
+    """
+    B = np.minimum.accumulate((np.abs(delta_bar) + se)[::-1])[::-1]
+    return np.interp(np.log(x), np.log(x_b), B, left=B[0], right=np.nan)
