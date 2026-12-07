@@ -95,3 +95,10 @@ def tail_sum(p):
     Summed from the last mode up, smallest terms first, so the small tail is not lost in rounding.
     """
     return np.cumsum(p[::-1])[::-1]
+
+
+def local_r(lam, T, k):
+    """r(k): the slope of the least-squares line through the points (ln lambda_k', ln sqrt(T(k')))
+    over k's window, k/sqrt2 <= k' <= sqrt2 k. lam[0] is lambda_1, T[0] is T(1)."""
+    w = window(k) - 1
+    return np.polyfit(np.log(lam[w]), 0.5 * np.log(T[w]), 1)[0]
