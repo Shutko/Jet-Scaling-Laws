@@ -173,6 +173,12 @@ def spectrum_mean(spec_dir, N, depth=4, relative=False):
     return lam.mean(axis=0), lam.std(axis=0, ddof=1) / np.sqrt(len(lam))
 
 
+def richardson_samples(spec_dir, N, depth=4):
+    """lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2) of each sample: shape (SAMPLES, N/2)."""
+    lam = load_spectra(spec_dir, N, depth)[:, : N // 2]
+    return 2 * lam - load_spectra(spec_dir, N // 2, depth)
+
+
 def richardson_mean(spec_dir, N, depth=4, relative=False):
     """Mean over the samples of lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2), and its
     SEM: two arrays of shape (N/2,), k = 1, ..., N/2.
@@ -180,12 +186,18 @@ def richardson_mean(spec_dir, N, depth=4, relative=False):
     lambda_{s,k}(N/2) is sample s's half. If lambda_k(N) = lambda_k + c_k / N + O(1/N^2), then
     lambda^inf = lambda_k + O(1/N^2): the 1/N term cancels. SEM and relative as in spectrum_mean.
     """
-    lam = load_spectra(spec_dir, N, depth)[:, : N // 2]
-    lam_half = load_spectra(spec_dir, N // 2, depth)
-    lam_inf = 2 * lam - lam_half
+    lam_inf = richardson_samples(spec_dir, N, depth)
     if relative:
         lam_inf = lam_inf / lam_inf[:, :1]
     return lam_inf.mean(axis=0), lam_inf.std(axis=0, ddof=1) / np.sqrt(len(lam_inf))
+
+
+def fit_alpha(lam, k_min=50, k_max=1000):
+    """(alpha, ln A) of lambda_k = A k^(-alpha) on k_min <= k <= k_max: the least-squares line
+    through the points (ln k, ln lambda_k), one point per k. lam[0] is lambda_1."""
+    k = np.arange(k_min, k_max + 1)
+    slope, intercept = np.polyfit(np.log(k), np.log(lam[k_min - 1 : k_max]), 1)
+    return -slope, intercept
 
 
 if __name__ == "__main__":
