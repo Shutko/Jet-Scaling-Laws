@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pythia8mc
 
@@ -135,7 +137,9 @@ if __name__ == "__main__":
     a = parser.parse_args()
     kwargs = dict(ecm=a.ecm, alpha_s=a.alpha_s, alpha_s_order=a.alpha_s_order, pT_min=a.pT_min)
     running = "run" if a.alpha_s_order else "fixed"
-    out = a.out or f"Zqq_E{a.ecm}_as{a.alpha_s}_{running}_n{a.n_events}_seed{a.seed}.npz"
+    name = f"Zqq_E{a.ecm}_as{a.alpha_s}_{running}_n{a.n_events}_seed{a.seed}.npz"
+    out = Path(a.out) if a.out else Path(__file__).parent.parent / "data" / "events" / name
+    out.parent.mkdir(parents=True, exist_ok=True)
     finals, snaps, version = generate(a.n_events, a.seed, **kwargs)
     save(out, finals, snaps, version, a.seed, **kwargs)
     print(out)
