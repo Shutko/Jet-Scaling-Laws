@@ -1,4 +1,6 @@
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import scipy.linalg
@@ -88,16 +90,80 @@ def kernel_matrix(F, depth=4, threads=1, rows=100):
     return K
 
 
+def set_blas_threads(n):
+    """Sets the threads of the math library (BLAS/LAPACK) to n; returns the number now set.
+
+    On Rorqual numpy and scipy call it through FlexiBLAS; the copy numpy loaded is found in
+    /proc/self/maps (Rorqual also offers another FlexiBLAS version, whose unloaded copy crashes
+    when called). Returns None without FlexiBLAS (the PC: there OPENBLAS_NUM_THREADS sets it).
+    """
+    loaded = sorted({line.split()[-1] for line in open("/proc/self/maps") if "/libflexiblas.so" in line})
+    if not loaded:
+        return None
+    lib = ctypes.CDLL(loaded[0])
+    lib.flexiblas_set_num_threads(ctypes.c_int(n))
+    return int(lib.flexiblas_get_num_threads())
+
+
 def spectrum(F, depth=4, threads=1, driver="evd"):
     """lambda_k(N), the eigenvalues of K_ij = K(x_i, x_j) / N, largest first: shape (N,).
 
+    Filling K: `threads` blocks at once, 1 BLAS thread each; eigh: `threads` BLAS threads.
     eigh(K.T, overwrite_a=True) lets LAPACK work in K's own memory: K is symmetric, so K.T is
     the same matrix in the memory layout LAPACK wants, and no second N x N copy is made (51 GB at
     N = 80,000). check_finite=False skips a scan for NaNs. driver "evd": the LAPACK method of our
     Rorqual runs. eigh returns increasing eigenvalues; [::-1] makes lam[0] = lambda_1.
     """
+    set_blas_threads(1)
     K = kernel_matrix(F, depth, threads)
+    set_blas_threads(threads)
     lam = scipy.linalg.eigh(
         K.T, eigvals_only=True, overwrite_a=True, check_finite=False, driver=driver
     )
     return lam[::-1]
+
+
+def sample_inputs(path, N, s):
+    """The inputs of sample s of size N and of its half, from the feature file at path: two arrays.
+
+    Each column is shifted and scaled by its mean and standard deviation over the standardization
+    rows. mmap_mode="r" reads from disk only the rows that are used.
+    """
+    F = np.load(path, mmap_mode="r")
+    full, half = rows(N, s)
+    assert half.stop <= len(F), f"{path} has {len(F)} rows, sample needs {half.stop}"
+    mean, sd = standardizer(F[:N_STD])
+    return (F[full] - mean) / sd, (F[half] - mean) / sd
+
+
+def save_spectra(path, N, s, depth=4, threads=1):
+    """lambda_k of sample s of size N and of its half, each saved as L<depth>_N<n>_s<s>.npy.
+
+    The feature file data/features/<feature type>/<set>.npy at path gives the folder
+    data/spectra/<feature type>/<set>/. A spectrum whose file exists is skipped.
+    """
+    path = Path(path)
+    out_dir = path.parents[2] / "spectra" / path.parent.name / path.stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for X in sample_inputs(path, N, s):
+        out = out_dir / f"L{depth}_N{len(X)}_s{s}.npy"
+        if out.exists():
+            print(out, "exists, skipped")
+            continue
+        np.save(out, spectrum(X, depth, threads))
+        print(out)
+
+
+if __name__ == "__main__":
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--features", required=True)
+    parser.add_argument("--N", type=int, nargs="+", required=True)
+    parser.add_argument("--s", type=int, required=True)
+    parser.add_argument("--depth", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", 1)))
+    a = parser.parse_args()
+    for N in a.N:
+        save_spectra(a.features, N, a.s, a.depth, a.threads)
