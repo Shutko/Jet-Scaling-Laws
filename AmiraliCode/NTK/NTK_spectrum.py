@@ -123,8 +123,8 @@ def spectrum(F, depth=4, threads=1, driver="evd"):
     return lam[::-1]
 
 
-def sample_inputs(path, N, s):
-    """The inputs of sample s of size N and of its half, from the feature file at path: two arrays.
+def NTKsample_inputFeatures(path, N, s):
+    """The inputs of NTK from sample s of size N and of its half, from the feature file at path: two arrays.
 
     Each column is shifted and scaled by its mean and standard deviation over the standardization
     rows. mmap_mode="r" reads from disk only the rows that are used.
@@ -142,10 +142,11 @@ def save_spectra(path, N, s, depth=4, threads=1):
     The feature file data/features/<feature type>/<set>.npy at path gives the folder
     data/spectra/<feature type>/<set>/. A spectrum whose file exists is skipped.
     """
+    assert N // 2 not in SIZES, f"the half's file (n = {N // 2}) would clash with the samples of size {N // 2}"
     path = Path(path)
     out_dir = path.parents[2] / "spectra" / path.parent.name / path.stem
     out_dir.mkdir(parents=True, exist_ok=True)
-    for X in sample_inputs(path, N, s):
+    for X in NTKsample_inputFeatures(path, N, s):
         out = out_dir / f"L{depth}_N{len(X)}_s{s}.npy"
         if out.exists():
             print(out, "exists, skipped")
