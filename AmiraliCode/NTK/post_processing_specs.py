@@ -121,3 +121,14 @@ def local_rs(lam_samples, T_samples, ks):
     r = np.array([local_r(lam, T, k) for k in ks])
     r_s = np.array([[local_r(l, t, k) for k in ks] for l, t in zip(lam_samples, T_samples)])
     return r, r_s.std(axis=0, ddof=1) / np.sqrt(len(r_s))
+
+
+def load_tails(tail_dir, N, depth=4):
+    """T_{s,k} of a target that save_tails saved in tail_dir, for the samples of size N (or the
+    halves, N = half size): shape (SAMPLES, K), k = 1, ..., K; K = the samples' cutoff N/30."""
+    return np.stack([np.load(Path(tail_dir) / f"L{depth}_N{N}_s{s}.npy") for s in range(SAMPLES)])
+
+
+def richardson_saved_tails(tail_dir, N, depth=4):
+    """T^inf_{s,k} = 2 T_{s,k}(N) - T_{s,k}(N/2) of each sample, from the saved tails: shape (SAMPLES, N/30)."""
+    return 2 * load_tails(tail_dir, N, depth) - load_tails(tail_dir, N // 2, depth)
