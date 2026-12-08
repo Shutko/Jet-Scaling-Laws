@@ -15,6 +15,12 @@ def standardizer(X_std):
 N_STD = 1_000_000
 SIZES = (80_000, 10_000, 3_000, 1_000)
 SAMPLES = 10
+TRUST = 1 / 30
+
+
+def trusted_k(N):
+    """By default a spectrum of N events is trusted for k <= N/30 (Amir, 2026-12-07)."""
+    return int(N * TRUST)
 
 
 def rows(N, s):
@@ -105,8 +111,10 @@ def set_blas_threads(n):
     return int(lib.flexiblas_get_num_threads())
 
 
-def spectrum(F, depth=4, threads=1, driver="evd"):
+def spectrum(F, depth=4, threads=1, driver="evd", vectors=False):
     """lambda_k(N), the eigenvalues of K_ij = K(x_i, x_j) / N, largest first: shape (N,).
+    vectors=True: also the unit eigenvectors u_k, the columns of U (N, N) in the same order;
+    returns (lam, U).
 
     Filling K: `threads` blocks at once, 1 BLAS thread each; eigh: `threads` BLAS threads.
     eigh(K.T, overwrite_a=True) lets LAPACK work in K's own memory: K is symmetric, so K.T is
@@ -117,10 +125,13 @@ def spectrum(F, depth=4, threads=1, driver="evd"):
     set_blas_threads(1)
     K = kernel_matrix(F, depth, threads)
     set_blas_threads(threads)
-    lam = scipy.linalg.eigh(
-        K.T, eigvals_only=True, overwrite_a=True, check_finite=False, driver=driver
+    out = scipy.linalg.eigh(
+        K.T, eigvals_only=not vectors, overwrite_a=True, check_finite=False, driver=driver
     )
-    return lam[::-1]
+    if not vectors:
+        return out[::-1]
+    lam, U = out
+    return lam[::-1], U[:, ::-1]
 
 
 def target_power(U, y, y_mean=0.0):
@@ -148,23 +159,36 @@ def NTKsample_inputFeatures(path, N, s):
     return (F[full] - mean) / sd, (F[half] - mean) / sd
 
 
-def save_spectra(path, N, s, depth=4, threads=1):
+def save_spectra(path, N, s, depth=4, threads=1, vectors=False):
     """lambda_k of sample s of size N and of its half, each saved as L<depth>_N<n>_s<s>.npy.
 
     The feature file data/features/<feature type>/<set>.npy at path gives the folder
-    data/spectra/<feature type>/<set>/. A spectrum whose file exists is skipped.
+    data/spectra/<feature type>/<set>/. vectors=True: also u_1, ..., u_{N/30} of each, the
+    sample's trusted range (for its half too), as the columns of an (n, N/30) array in
+    data/eigvecs/<feature type>/<set>/, same file name. A file that exists is kept; a spectrum
+    is skipped when all its files exist.
     """
     assert N // 2 not in SIZES, f"the half's file (n = {N // 2}) would clash with the samples of size {N // 2}"
     path = Path(path)
-    out_dir = path.parents[2] / "spectra" / path.parent.name / path.stem
-    out_dir.mkdir(parents=True, exist_ok=True)
+    spec_dir = path.parents[2] / "spectra" / path.parent.name / path.stem
+    vec_dir = path.parents[2] / "eigvecs" / path.parent.name / path.stem
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    if vectors:
+        vec_dir.mkdir(parents=True, exist_ok=True)
     for X in NTKsample_inputFeatures(path, N, s):
-        out = out_dir / f"L{depth}_N{len(X)}_s{s}.npy"
-        if out.exists():
-            print(out, "exists, skipped")
+        spec, vec = spec_dir / f"L{depth}_N{len(X)}_s{s}.npy", vec_dir / f"L{depth}_N{len(X)}_s{s}.npy"
+        if spec.exists() and (vec.exists() or not vectors):
+            print(spec, "exists, skipped")
             continue
-        np.save(out, spectrum(X, depth, threads))
-        print(out)
+        if vectors:
+            lam, U = spectrum(X, depth, threads, vectors=True)
+            np.save(vec, np.ascontiguousarray(U[:, : trusted_k(N)]))
+            print(vec)
+        else:
+            lam = spectrum(X, depth, threads)
+        if not spec.exists():
+            np.save(spec, lam)
+            print(spec)
 
 
 if __name__ == "__main__":
@@ -177,6 +201,7 @@ if __name__ == "__main__":
     parser.add_argument("--s", type=int, required=True)
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--threads", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", 1)))
+    parser.add_argument("--vectors", action="store_true")
     a = parser.parse_args()
     for N in a.N:
-        save_spectra(a.features, N, a.s, a.depth, a.threads)
+        save_spectra(a.features, N, a.s, a.depth, a.threads, a.vectors)

@@ -2,10 +2,9 @@ from pathlib import Path
 
 import numpy as np
 
-from NTK_spectrum import SAMPLES
+from NTK_spectrum import SAMPLES, trusted_k
 
 PER_DECADE, J_MIN, WINDOW = 1000, 3, np.sqrt(2)
-TRUST = 1 / 30
 
 
 def load_spectra(spec_dir, N, depth=4):
@@ -43,11 +42,6 @@ def richardson_mean(spec_dir, N, depth=4, relative=False):
     if relative:
         lam_inf = lam_inf / lam_inf[:, :1]
     return lam_inf.mean(axis=0), lam_inf.std(axis=0, ddof=1) / np.sqrt(len(lam_inf))
-
-
-def trusted_k(N):
-    """By default a spectrum of N events is trusted for k <= N/30 (Amir, 2026-12-07)."""
-    return int(N * TRUST)
 
 
 def fit_alpha(lam, k_min=50, k_max=1000):
