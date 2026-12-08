@@ -111,10 +111,12 @@ def set_blas_threads(n):
     return int(lib.flexiblas_get_num_threads())
 
 
-def spectrum(F, depth=4, threads=1, driver="evd", vectors=False):
+def spectrum(F, depth=4, threads=1, driver="evd", vectors=0):
     """lambda_k(N), the eigenvalues of K_ij = K(x_i, x_j) / N, largest first: shape (N,).
-    vectors=True: also the unit eigenvectors u_k, the columns of U (N, N) in the same order;
-    returns (lam, U).
+    vectors = m > 0: instead lambda_1, ..., lambda_m and the unit eigenvectors u_1, ..., u_m, the
+    columns of U (N, m); returns (lam, U). These come from LAPACK's "evr" with subset_by_index:
+    "evd" with vectors needs a work array of about 2N^2 numbers, more than 32-bit LAPACK can
+    index (2^31) once N > 32,000.
 
     Filling K: `threads` blocks at once, 1 BLAS thread each; eigh: `threads` BLAS threads.
     eigh(K.T, overwrite_a=True) lets LAPACK work in K's own memory: K is symmetric, so K.T is
@@ -125,12 +127,15 @@ def spectrum(F, depth=4, threads=1, driver="evd", vectors=False):
     set_blas_threads(1)
     K = kernel_matrix(F, depth, threads)
     set_blas_threads(threads)
-    out = scipy.linalg.eigh(
-        K.T, eigvals_only=not vectors, overwrite_a=True, check_finite=False, driver=driver
-    )
     if not vectors:
-        return out[::-1]
-    lam, U = out
+        lam = scipy.linalg.eigh(
+            K.T, eigvals_only=True, overwrite_a=True, check_finite=False, driver=driver
+        )
+        return lam[::-1]
+    N = len(K)
+    lam, U = scipy.linalg.eigh(
+        K.T, subset_by_index=[N - vectors, N - 1], overwrite_a=True, check_finite=False, driver="evr"
+    )
     return lam[::-1], U[:, ::-1]
 
 
@@ -165,8 +170,8 @@ def save_spectra(feature_path, N, s, depth=4, threads=1, vectors=False):
     The feature file data/features/<feature type>/<set>.npy at feature_path gives the folder
     data/spectra/<feature type>/<set>/. vectors=True: also u_1, ..., u_{N/30} of each, the
     sample's trusted range (for its half too), as the columns of an (n, N/30) array in
-    data/eigvecs/<feature type>/<set>/, same file name. A file that exists is kept; a spectrum
-    is skipped when all its files exist.
+    data/eigvecs/<feature type>/<set>/, same file name (a second eigh, as "evd" cannot give
+    vectors at N = 80,000; see spectrum). A file that exists is skipped.
     """
     assert N // 2 not in SIZES, f"the half's file (n = {N // 2}) would clash with the samples of size {N // 2}"
     feature_path = Path(feature_path)
@@ -177,18 +182,16 @@ def save_spectra(feature_path, N, s, depth=4, threads=1, vectors=False):
         vec_dir.mkdir(parents=True, exist_ok=True)
     for X in NTKsample_inputFeatures(feature_path, N, s):
         spec, vec = spec_dir / f"L{depth}_N{len(X)}_s{s}.npy", vec_dir / f"L{depth}_N{len(X)}_s{s}.npy"
-        if spec.exists() and (vec.exists() or not vectors):
+        if spec.exists():
             print(spec, "exists, skipped")
-            continue
-        if vectors:
-            lam, U = spectrum(X, depth, threads, vectors=True)
-            np.save(vec, np.ascontiguousarray(U[:, : trusted_k(N)]))
-            print(vec)
         else:
-            lam = spectrum(X, depth, threads)
-        if not spec.exists():
-            np.save(spec, lam)
+            np.save(spec, spectrum(X, depth, threads))
             print(spec)
+        if vectors and vec.exists():
+            print(vec, "exists, skipped")
+        elif vectors:
+            np.save(vec, spectrum(X, depth, threads, vectors=trusted_k(N))[1])
+            print(vec)
 
 
 def save_tails(feature_path, target_path, N, s, depth=4, centre=True):
