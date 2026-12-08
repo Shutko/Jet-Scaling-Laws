@@ -232,6 +232,10 @@ if __name__ == "__main__":
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--threads", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", 1)))
     parser.add_argument("--vectors", action="store_true")
+    parser.add_argument("--targets", nargs="*", default=[])
+    parser.add_argument("--no-centre", action="store_true")
     a = parser.parse_args()
     for N in a.N:
         save_spectra(a.features, N, a.s, a.depth, a.threads, a.vectors)
+        for target in a.targets:
+            save_tails(a.features, target, N, a.s, a.depth, centre=not a.no_centre)
