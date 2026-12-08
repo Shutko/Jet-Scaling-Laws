@@ -146,36 +146,36 @@ def target_power(U, y, y_mean=0.0):
     return (U.T @ (y - y_mean)) ** 2 / len(y)
 
 
-def NTKsample_inputFeatures(path, N, s):
-    """The inputs of NTK from sample s of size N and of its half, from the feature file at path: two arrays.
+def NTKsample_inputFeatures(feature_path, N, s):
+    """The inputs of NTK from sample s of size N and of its half, from the feature file at feature_path: two arrays.
 
     Each column is shifted and scaled by its mean and standard deviation over the standardization
     rows. mmap_mode="r" reads from disk only the rows that are used.
     """
-    F = np.load(path, mmap_mode="r")
+    F = np.load(feature_path, mmap_mode="r")
     full, half = rows(N, s)
-    assert half.stop <= len(F), f"{path} has {len(F)} rows, sample needs {half.stop}"
+    assert half.stop <= len(F), f"{feature_path} has {len(F)} rows, sample needs {half.stop}"
     mean, sd = standardizer(F[:N_STD])
     return (F[full] - mean) / sd, (F[half] - mean) / sd
 
 
-def save_spectra(path, N, s, depth=4, threads=1, vectors=False):
+def save_spectra(feature_path, N, s, depth=4, threads=1, vectors=False):
     """lambda_k of sample s of size N and of its half, each saved as L<depth>_N<n>_s<s>.npy.
 
-    The feature file data/features/<feature type>/<set>.npy at path gives the folder
+    The feature file data/features/<feature type>/<set>.npy at feature_path gives the folder
     data/spectra/<feature type>/<set>/. vectors=True: also u_1, ..., u_{N/30} of each, the
     sample's trusted range (for its half too), as the columns of an (n, N/30) array in
     data/eigvecs/<feature type>/<set>/, same file name. A file that exists is kept; a spectrum
     is skipped when all its files exist.
     """
     assert N // 2 not in SIZES, f"the half's file (n = {N // 2}) would clash with the samples of size {N // 2}"
-    path = Path(path)
-    spec_dir = path.parents[2] / "spectra" / path.parent.name / path.stem
-    vec_dir = path.parents[2] / "eigvecs" / path.parent.name / path.stem
+    feature_path = Path(feature_path)
+    spec_dir = feature_path.parents[2] / "spectra" / feature_path.parent.name / feature_path.stem
+    vec_dir = feature_path.parents[2] / "eigvecs" / feature_path.parent.name / feature_path.stem
     spec_dir.mkdir(parents=True, exist_ok=True)
     if vectors:
         vec_dir.mkdir(parents=True, exist_ok=True)
-    for X in NTKsample_inputFeatures(path, N, s):
+    for X in NTKsample_inputFeatures(feature_path, N, s):
         spec, vec = spec_dir / f"L{depth}_N{len(X)}_s{s}.npy", vec_dir / f"L{depth}_N{len(X)}_s{s}.npy"
         if spec.exists() and (vec.exists() or not vectors):
             print(spec, "exists, skipped")
@@ -189,6 +189,36 @@ def save_spectra(path, N, s, depth=4, threads=1, vectors=False):
         if not spec.exists():
             np.save(spec, lam)
             print(spec)
+
+
+def save_tails(feature_path, target_path, N, s, depth=4, centre=True):
+    """T(k) = sum_{j >= k} p_j of a target, k = 1, ..., N/30, on sample s of size N and on its half,
+    each saved as L<depth>_N<n>_s<s>.npy in data/tails/<feature type>/<set>/<target>/.
+
+    target_path: data/targets/<target>/<set>.npy, one value per row of the feature file at
+    feature_path. centre=True: the target is centred by y_mean, its mean over the
+    standardization rows; centre=False: y_mean = 0, and the folder is <target>_uncentred/.
+    Uses the vectors u_1, ..., u_{N/30} that save_spectra(vectors=True) saved: summed over all
+    k, p_k = mean((y - y_mean)^2), so T(k) = mean((y - y_mean)^2) - sum_{j < k} p_j. A file
+    that exists is skipped.
+    """
+    feature_path, target_path = Path(feature_path), Path(target_path)
+    y = np.load(target_path, mmap_mode="r")
+    assert len(y) == len(np.load(feature_path, mmap_mode="r")), "target and features differ in rows"
+    y_mean = y[:N_STD].mean() if centre else 0.0
+    vec_dir = feature_path.parents[2] / "eigvecs" / feature_path.parent.name / feature_path.stem
+    target = target_path.parent.name + ("" if centre else "_uncentred")
+    out_dir = feature_path.parents[2] / "tails" / feature_path.parent.name / feature_path.stem / target
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for r in rows(N, s):
+        name = f"L{depth}_N{r.stop - r.start}_s{s}.npy"
+        if (out_dir / name).exists():
+            print(out_dir / name, "exists, skipped")
+            continue
+        p = target_power(np.load(vec_dir / name), y[r], y_mean)
+        T = np.mean((y[r] - y_mean) ** 2) - np.concatenate([[0.0], np.cumsum(p)[:-1]])
+        np.save(out_dir / name, T)
+        print(out_dir / name)
 
 
 if __name__ == "__main__":
