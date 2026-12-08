@@ -139,6 +139,14 @@ def spectrum(F, depth=4, threads=1, driver="evd", vectors=0):
     return lam[::-1], U[:, ::-1]
 
 
+def tail_sum(p):
+    """T(k) = sum_{j >= k} p_j for k = 1, ..., len(p): shape (len(p),); p[0] is p_1.
+
+    Summed from the last mode up, smallest terms first, so the small tail is not lost in rounding.
+    """
+    return np.cumsum(p[::-1])[::-1]
+
+
 def target_power(U, y, y_mean=0.0):
     """p_k = (u_k . (y - y_mean))^2 / N, the target's power in mode k: shape (U.shape[1],).
 
@@ -223,6 +231,27 @@ def save_tails(feature_path, target_path, N, s, depth=4, centre=True):
         np.save(out_dir / name, T)
         print(out_dir / name)
 
+
+def save_random_tails_pj_equals_lambdaj_method(feature_path, N, s, depth=4):
+    """T(k) = sum_{j >= k} lambda_j of sample s of size N and of its half, k = 1, ..., N/30, each saved as
+    L<depth>_N<n>_s<s>.npy in data/tails/<feature type>/<set>/random_pj_equals_lambdaj_method/.
+
+    The random target with p_j = lambda_j: its power averaged over draws, exact on any events, so
+    no draw and no eigenvectors are needed. Uses all n of the lambda_k that save_spectra saved
+    (the feature file itself is not read). A file that exists is skipped.
+    """
+    feature_path = Path(feature_path)
+    spec_dir = feature_path.parents[2] / "spectra" / feature_path.parent.name / feature_path.stem
+    out_dir = (feature_path.parents[2] / "tails" / feature_path.parent.name / feature_path.stem
+               / "random_pj_equals_lambdaj_method")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for n in (N, N // 2):
+        name = f"L{depth}_N{n}_s{s}.npy"
+        if (out_dir / name).exists():
+            print(out_dir / name, "exists, skipped")
+            continue
+        np.save(out_dir / name, tail_sum(np.load(spec_dir / name))[: trusted_k(N)])
+        print(out_dir / name)
 
 if __name__ == "__main__":
     import argparse
