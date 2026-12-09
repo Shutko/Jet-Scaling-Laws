@@ -62,10 +62,7 @@ import numpy as np
 PYTHIA_SEED_MAX = 900_000_000
 
 try:
-    try:
-        import pythia8
-    except ImportError:
-        import pythia8mc as pythia8   # pip install pythia8mc
+    import pythia8
 except ImportError as exc:
     raise SystemExit(
         "pythia8 Python bindings are not importable. On this machine they "
@@ -74,7 +71,7 @@ except ImportError as exc:
     ) from exc
 
 
-def configure_pythia(seed: int, ecm: float, fixed_alpha=None) -> "pythia8.Pythia":
+def configure_pythia(seed: int, ecm: float) -> "pythia8.Pythia":
     """Configure a Pythia instance for e+e- -> gamma*/Z -> q qbar at sqrt(s) = ecm
     with ISR off, MPI off, FSR on, and hadronization off."""
     p = pythia8.Pythia()
@@ -87,8 +84,7 @@ def configure_pythia(seed: int, ecm: float, fixed_alpha=None) -> "pythia8.Pythia
         # e+ e- -> gamma*/Z; force Z (id 23) to decay only to quarks.
         "WeakSingleBoson:ffbar2gmZ = on",
         "23:onMode = off",
-        # "23:onIfAny = 1 2 3 4 5",
-        "23:onIfAny = 2",
+        "23:onIfAny = 1 2 3 4 5",
         # Make incoming leptons point-like with the full beam energy. Without
         # this the default lepton PDF puts a bremsstrahlung tail on the e+ /
         # e- energy and leaks momentum into status-63 beam photons even with
@@ -115,8 +111,6 @@ def configure_pythia(seed: int, ecm: float, fixed_alpha=None) -> "pythia8.Pythia
         "Next:numberShowProcess = 0",
         "Next:numberCount = 0",
     ]
-    if fixed_alpha is not None: 
-        settings += ["TimeShower:alphaSorder = 0", f"TimeShower:alphaSvalue force= {fixed_alpha}"]
     for s in settings:
         p.readString(s)
     if not p.init():
@@ -196,10 +190,6 @@ def extract_snapshots(event) -> List[np.ndarray]:
             dtype=np.float64,
         )
         snapshots.append(snap)
-        ## cut off at less splittings .... ## 
-        if len(snapshots) == 2: 
-            break
-        #####################################
         i = j
     return snapshots
 
@@ -218,8 +208,6 @@ def parse_args() -> argparse.Namespace:
                         default=Path("pythia_zqq_splittings"))
     parser.add_argument("--tolerance", type=float, default=1e-6,
                         help="Per-component conservation tolerance (GeV).")
-    parser.add_argument("--fixedalpha", type=float, default=None,
-                        help="Freeze the shower alpha_s at this value (default: Pythia's running alpha_s).")
     parser.add_argument("--no-event-record", dest="save_event_record",
                         action="store_false", default=True,
                         help="Skip saving the full per-particle event record "
@@ -259,7 +247,7 @@ def main() -> None:
             f"--seed must be -1 (random) or in [1, {PYTHIA_SEED_MAX}]; got {args.seed}"
         )
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    pythia = configure_pythia(args.seed, args.ecm, args.fixedalpha)
+    pythia = configure_pythia(args.seed, args.ecm)
 
     # buffers[k] holds (event_id, snapshot_array) pairs for shower step k.
     buffers: Dict[int, List[Tuple[int, np.ndarray]]] = defaultdict(list)
@@ -298,8 +286,8 @@ def main() -> None:
         snaps = extract_snapshots(event)
         for step, snap in enumerate(snaps, start=1):
             buffers[step].append((iev, snap))
-        # if snaps:
-        #     final_snaps.append((iev, snaps[-1]))
+        if snaps:
+            final_snaps.append((iev, snaps[-1]))
         if (iev + 1) % report_every == 0:
             print(f"  ... event {iev + 1} / {args.n_events}")
 
@@ -317,7 +305,6 @@ def main() -> None:
         "n_events_generated": n_generated,
         "n_events_skipped": n_skipped,
         "ecm_GeV": args.ecm,
-        "fixed_alpha": args.fixedalpha,
         "seed": args.seed,
         "tolerance_GeV": args.tolerance,
         "expected_total_4momentum": expected.tolist(),
