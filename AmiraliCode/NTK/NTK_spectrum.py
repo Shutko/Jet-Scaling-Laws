@@ -37,7 +37,7 @@ def rows(N, s):
 SW2, SB2 = 2.0, 0.1
 
 
-def arccos_relu(Sigma12, Sigma11, Sigma22):
+def arccos_relu(Sigma12, Sigma11, Sigma22, offset=None):
     """The two Gaussian averages of one ReLU layer, for every pair of events (x, x').
 
     Sigma12: (n, n') matrix Sigma(x, x'); Sigma11: (n,) Sigma(x, x); Sigma22: (n',) Sigma(x', x').
@@ -45,22 +45,33 @@ def arccos_relu(Sigma12, Sigma11, Sigma22):
     relu_relu = <relu(u) relu(u')> = sqrt(Sigma11 Sigma22) (sin theta + (pi - theta) cos theta)/2pi
     step_step = <step(u) step(u')> = (pi - theta) / 2pi, the chance that u and u' are both positive,
     (u, u') a centred Gaussian pair with covariance Sigma; step = relu' (1 if u > 0, else 0).
+    offset: x' number a + offset is the same event as x number a (see ntk), or None. For those
+    pairs cos theta = 1 is set exactly (see the comment below).
     """
     norm = np.sqrt(np.outer(Sigma11, Sigma22))
     cos = np.clip(Sigma12 / norm, -1.0, 1.0)
+    # In our calculations we set cos theta = 1 by hand for an event with itself, since otherwise
+    # the rounding error would enter as its square root: the computed ratio is 1 - delta with
+    # delta ~ 1e-16, and arccos(1 - delta) ~ sqrt(2 delta) ~ 1e-8. Alternatively, one can make the
+    # calculation more robust by tracking 1 - cos theta in the recursion instead of cos theta;
+    # that would also help pairs of different events at tiny angles.
+    if offset is not None:
+        np.fill_diagonal(cos[:, offset:], 1.0)  # the pairs (a, a + offset)
     theta = np.arccos(cos)
     relu_relu = norm * (np.sqrt(1 - cos**2) + (np.pi - theta) * cos) / (2 * np.pi)
     step_step = (np.pi - theta) / (2 * np.pi)
     return relu_relu, step_step
 
 
-def ntk(X1, X2, depth=4, sw2=SW2, sb2=SB2):
+def ntk(X1, X2, depth=4, sw2=SW2, sb2=SB2, offset=None):
     """NTK matrix K(x, x') of a ReLU network with `depth` hidden layers; x: rows of X1, x': of X2.
 
     X1: (n, n0), X2: (n', n0), standardized events; n0 = X1.shape[1], the features per event (337).
     Start:      Sigma(x, x') = sw2 x.x' / n0 + sb2,  K = Sigma
     Each layer: Sigma(x, x') = sw2 relu_relu + sb2,  K = K sw2 step_step + Sigma
     On the diagonal theta = 0, so Sigma(x, x) becomes sw2 Sigma(x, x) / 2 + sb2.
+    offset: when X1 is a block of X2's rows, X1[a] = X2[a + offset]; the pairs of an event with
+    itself then get theta = 0 exactly (arccos_relu). None: no event is in both.
     Returns K, (n, n').
     """
     n0 = X1.shape[1]
@@ -69,10 +80,22 @@ def ntk(X1, X2, depth=4, sw2=SW2, sb2=SB2):
     Sigma22 = sw2 * np.einsum("ij,ij->i", X2, X2) / n0 + sb2
     K = Sigma12.copy()
     for _ in range(depth):
-        relu_relu, step_step = arccos_relu(Sigma12, Sigma11, Sigma22)
+        relu_relu, step_step = arccos_relu(Sigma12, Sigma11, Sigma22, offset)
         Sigma12 = sw2 * relu_relu + sb2
         Sigma11, Sigma22 = sw2 * Sigma11 / 2 + sb2, sw2 * Sigma22 / 2 + sb2
         K = K * sw2 * step_step + Sigma12
+    return K
+
+
+def ntk_diag(X, depth=4, sw2=SW2, sb2=SB2):
+    """K(x, x) of each event x, a row of X (n, n0): shape (n,). The theta = 0 formulas of ntk:
+    Sigma(x, x) = sw2 x.x / n0 + sb2, K = Sigma; each layer: Sigma -> sw2 Sigma / 2 + sb2, K -> K sw2 / 2 + Sigma.
+    """
+    Sigma = sw2 * np.einsum("ij,ij->i", X, X) / X.shape[1] + sb2
+    K = Sigma.copy()
+    for _ in range(depth):
+        Sigma = sw2 * Sigma / 2 + sb2
+        K = K * sw2 / 2 + Sigma
     return K
 
 
@@ -89,7 +112,7 @@ def kernel_matrix(F, depth=4, threads=1, rows=100):
     K = np.empty((N, N))
 
     def block(i):
-        K[i : i + rows] = ntk(F[i : i + rows], F, depth) / N
+        K[i : i + rows] = ntk(F[i : i + rows], F, depth, offset=i) / N
 
     with ThreadPoolExecutor(threads) as pool:
         list(pool.map(block, range(0, N, rows)))
