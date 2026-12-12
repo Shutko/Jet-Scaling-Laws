@@ -105,9 +105,15 @@ def _raise_unless_ok(status, info=None):
         raise RuntimeError(f"cuSOLVER info {int(info.get()[0])}")
 
 
+SYTRD_FLOOR = 22_000_000  # doubles (176 MB): more than the 1.7e7 Dsytrd writes at any n below 2e4 (measured)
+
+
 def sytrd_workspace(n):
     """The doubles cuSOLVER's Dsytrd writes in its workspace at size n: n^2/32 + 258 n (measured on CUDA 12.6 at
-    n = 4e4 to 7e4; it asks for twice the quadratic term, 5.2 GB at n = 1e5, which does not fit beside K on one H100)."""
+    n = 2e4 to 7e4; it asks for twice the quadratic term, 5.2 GB at n = 1e5, which does not fit beside K on one H100).
+    Below n = 2e4 it writes about 1.7e7 doubles whatever n (measured at n = 5e3 to 1.5e4), and below n = 5e3 it
+    writes all it asks for (about n^2): sytrd_gpu never hands it less than SYTRD_FLOOR or less than it asks for at
+    those sizes."""
     return n * n // 32 + 258 * n
 
 
@@ -123,9 +129,11 @@ def sytrd_gpu(K):
         make up Q (the input of the tails' Q^T y); K itself is gone.
 
     Method: Dsytrd asks for a workspace of n^2/16 + 258 n doubles, which at n = 1e5 does not fit beside K on one
-    H100; measured, it writes only half of that (sytrd_workspace). So it is handed 1.15 times the measured amount plus
-    1e6 doubles, followed by GUARD doubles of CANARY; the guard is checked afterwards and an error raised if any
-    changed (a cuSOLVER that writes more; the fallback is then a second GPU for the workspace, TODO.md).
+    H100; measured, it writes only half of that at large n (sytrd_workspace). So it is handed 1.15 times the measured
+    amount plus 1e6 doubles (at least SYTRD_FLOOR, and never more than it asks for), followed by GUARD doubles of
+    CANARY; the guard is checked afterwards and an error raised if any changed (a cuSOLVER that writes more; the
+    fallback is then a second GPU for the workspace, TODO.md). Dsytrd ignores a smaller lwork and writes what it
+    needs, so the guard is the only protection.
     Stops: on a cuSOLVER error or a changed guard.
     """
     import cupy as cp
@@ -137,7 +145,7 @@ def sytrd_gpu(K):
     lwork = ctypes.c_int()
     _raise_unless_ok(lib.cusolverDnDsytrd_bufferSize(handle, _LOWER, n, K.data.ptr, n, d.data.ptr, e.data.ptr,
                                                      tau.data.ptr, ctypes.byref(lwork)))
-    lwork = min(lwork.value, int(1.15 * sytrd_workspace(n)) + 1_000_000)
+    lwork = min(lwork.value, max(int(1.15 * sytrd_workspace(n)) + 1_000_000, SYTRD_FLOOR))
     buffer = cp.full(lwork + GUARD, CANARY)
     _raise_unless_ok(lib.cusolverDnDsytrd(handle, _LOWER, n, K.data.ptr, n, d.data.ptr, e.data.ptr, tau.data.ptr,
                                           buffer.data.ptr, lwork, info.data.ptr), info)
@@ -174,6 +182,11 @@ def qt_vector_gpu(reflectors, tau, y):
     return cp.asnumpy(q)
 
 
+STEMR_ENTRIES = 1_000_000_000  # entries (8 GB) of one dstemr call's eigenvector array n x k (target_powers): k <= STEMR_ENTRIES / n
+STEMR_WINDOW = 0.25  # a cut between ranges is looked for within +- this fraction of a range's length around its even position
+STEMR_THREADS = 12  # dstemr calls at once (STEMR_THREADS x 8 GB of host memory)
+
+
 def target_powers(d, e, q):
     """p_j = (u_j . y)^2 / n for all n modes of K, largest eigenvalue first: a numpy array (n,). (T here is the
     tridiagonal matrix; the tail T(k) of tail_sum is another T.)
@@ -182,20 +195,133 @@ def target_powers(d, e, q):
     d, e: T's diagonal and off-diagonal (sytrd_gpu).
     q: Q^T y (qt_vector_gpu).
 
-    Method: u_j = Q z_j with z_j the eigenvectors of T, so u_j . y = z_j . (Q^T y). All n eigenvectors of T come from
-    LAPACK's dstemr (the MRRR algorithm, through scipy), an n x n array in host memory: 80 GB at n = 1e5. Where
+    Method: u_j = Q z_j with z_j the eigenvectors of T, so u_j . y = z_j . (Q^T y). The z_j come from LAPACK's dstemr
+    (the MRRR algorithm) in index ranges whose n x k eigenvector arrays have at most STEMR_ENTRIES entries,
+    STEMR_THREADS ranges at a time, each range's z_j dotted with q and dropped: an n x n array of all of them (80 GB
+    at n = 1e5) is never held, and no array has more than 2^31 entries, which LAPACK's 32-bit indices cannot address
+    (a larger array makes dstemr crash). The ranges are cut where neighbouring eigenvalues are far apart
+    (stemr_cuts): eigenvectors from different dstemr calls are orthogonal only to the extent that their eigenvalues
+    are separated, so a cut inside a cluster of near-equal eigenvalues would spoil the powers there. Where
     eigenvalues are degenerate to rounding, the single p_j within the cluster are arbitrary but their sum is not.
-    Stops on a dstemr error or if it returns fewer than n eigenpairs.
+    Stops on a dstemr error or if a call returns fewer eigenpairs than asked.
     """
-    from scipy.linalg import lapack
+    from concurrent.futures import ThreadPoolExecutor
 
     n = len(d)
-    e_n = np.append(e, 0.0)  # scipy's wrapper wants e of length n (the last entry is unused)
-    lwork, liwork, info = lapack.dstemr_lwork(d, e_n, 0, 0.0, 0.0, 1, n, compute_v=1)
-    m, w, Z, info = lapack.dstemr(d, e_n, 0, 0.0, 0.0, 1, n, compute_v=1, lwork=int(lwork), liwork=int(liwork))
-    if info != 0 or m != n:
-        raise RuntimeError(f"dstemr info = {info}, {m} of {n} eigenpairs")
-    return ((Z.T @ q) ** 2 / n)[::-1]  # dstemr's order is ascending
+    p = np.empty(n)
+    bounds = stemr_cuts(d, e, stemr_ranges(n))
+    assert max(b - a for a, b in zip(bounds[:-1], bounds[1:])) * n <= STEMR_ENTRIES, bounds
+
+    def powers(a, b):  # the eigenpairs a, ..., b - 1 (0-based, ascending)
+        Z = _stemr_range(d, e, a + 1, b)
+        p[a:b] = (Z.T @ q) ** 2 / n
+
+    with ThreadPoolExecutor(STEMR_THREADS) as pool:
+        for job in [pool.submit(powers, a, b) for a, b in zip(bounds[:-1], bounds[1:])]:
+            job.result()
+    return p[::-1]  # dstemr's order is ascending
+
+
+# LAPACK's dstemr and dstebz through ctypes, from scipy's own LAPACK (scipy.linalg.cython_lapack): scipy's Python
+# wrapper of dstemr always allocates an n x n eigenvector array, and we need only n x (range) at a time.
+
+
+def _lapack(name):
+    """The address of scipy's Cython LAPACK function `name`, for ctypes."""
+    import scipy.linalg.cython_lapack as cython_lapack
+
+    capsule = cython_lapack.__pyx_capi__[name]
+    get_name = ctypes.pythonapi.PyCapsule_GetName
+    get_name.restype, get_name.argtypes = ctypes.c_char_p, [ctypes.py_object]
+    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    get_pointer.restype, get_pointer.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+    return get_pointer(capsule, get_name(capsule))
+
+
+_P, _I, _D = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double)
+_ptr = lambda a: a.ctypes.data_as(_P)  # noqa: E731
+# dstemr(jobz, range, n, d, e, vl, vu, il, iu, m, w, z, ldz, nzc, isuppz, tryrac, work, lwork, iwork, liwork, info)
+_DSTEMR = None
+# dstebz(range, order, n, vl, vu, il, iu, abstol, d, e, m, nsplit, w, iblock, isplit, work, iwork, info)
+_DSTEBZ = None
+
+
+def _stemr_range(d, e, il, iu):
+    """The eigenvectors il, ..., iu (1-based, ascending) of the tridiagonal T: a Fortran-order numpy array
+    (n, iu - il + 1), one unit eigenvector per column, by LAPACK's dstemr."""
+    global _DSTEMR
+    if _DSTEMR is None:
+        _DSTEMR = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, _I, _P, _P, _D, _D, _I, _I, _I, _P, _P,
+                                   _I, _I, _P, _I, _P, _I, _P, _I, _I)(_lapack("dstemr"))
+    n, k = len(d), iu - il + 1
+    c = ctypes.c_int
+    d_, e_ = np.array(d, dtype=np.float64), np.zeros(n)  # dstemr overwrites d and e, and wants e of length n
+    e_[: n - 1] = e
+    w, Z = np.zeros(n), np.zeros((n, k), order="F")
+    isuppz, work, iwork = np.zeros(2 * k, dtype=np.int32), np.zeros(18 * n), np.zeros(10 * n, dtype=np.int32)
+    m, info, vl, vu = c(0), c(0), ctypes.c_double(0.0), ctypes.c_double(0.0)
+    _DSTEMR(b"V", b"I", c(n), _ptr(d_), _ptr(e_), vl, vu, c(il), c(iu), m, _ptr(w), _ptr(Z), c(n), c(k),
+            _ptr(isuppz), c(1), _ptr(work), c(18 * n), _ptr(iwork), c(10 * n), info)
+    if info.value != 0 or m.value != k:
+        raise RuntimeError(f"dstemr info = {info.value}, {m.value} of {k} eigenpairs")
+    return Z
+
+
+def _eigenvalues_by_index(d, e, il, iu):
+    """The eigenvalues il, ..., iu (1-based, ascending) of T by bisection (LAPACK's dstebz): a numpy array."""
+    global _DSTEBZ
+    if _DSTEBZ is None:
+        _DSTEBZ = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, _I, _D, _D, _I, _I, _D, _P, _P, _I, _I,
+                                   _P, _P, _P, _P, _P, _I)(_lapack("dstebz"))
+    n, k = len(d), iu - il + 1
+    c = ctypes.c_int
+    d_, e_ = np.array(d, dtype=np.float64), np.array(e, dtype=np.float64)
+    w, iblock, isplit = np.zeros(n), np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32)
+    work, iwork = np.zeros(4 * n), np.zeros(3 * n, dtype=np.int32)
+    m, nsplit, info = c(0), c(0), c(0)
+    vl, vu, abstol = ctypes.c_double(0.0), ctypes.c_double(0.0), ctypes.c_double(0.0)
+    _DSTEBZ(b"I", b"E", c(n), vl, vu, c(il), c(iu), abstol, _ptr(d_), _ptr(e_), m, nsplit, _ptr(w), _ptr(iblock),
+            _ptr(isplit), _ptr(work), _ptr(iwork), info)
+    if info.value != 0 or m.value != k:
+        raise RuntimeError(f"dstebz info = {info.value}, {m.value} of {k} eigenvalues")
+    return w[:k]
+
+
+def stemr_ranges(n, entries=None, window=STEMR_WINDOW):
+    """How many index ranges target_powers cuts the n eigenvectors into: the fewest whose widest range (the even
+    length plus the two cut windows) keeps n x width within `entries` (STEMR_ENTRIES if None): 1 up to n = 2.5e4, 2 at
+    3e4, 15 at 1e5."""
+    entries = STEMR_ENTRIES if entries is None else entries
+    return int(np.ceil(n / (entries / n / (1 + 2 * window))))
+
+
+def stemr_cuts(d, e, ranges, window=STEMR_WINDOW):
+    """Where to cut the n eigenvalues of T (0-based, ascending) into `ranges` index ranges of about n / ranges each:
+    the cut indices 0 = b_0 < b_1 < ... < b_ranges = n, range r being b_r, ..., b_{r+1} - 1.
+
+    Each cut goes before the eigenvalue with the largest relative gap (lambda_i - lambda_{i-1}) / |lambda_i| within
+    +- window of a range's length around its even position; the eigenvalues there come from _eigenvalues_by_index.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    n = len(d)
+    if ranges <= 1:
+        return [0, n]
+    size = n / ranges
+    half = max(2, int(window * size))
+
+    def cut(r):
+        t = int(round(r * size))
+        a, b = max(t - half, 1), min(t + half, n - 1)  # the cut goes before an index i with a < i <= b
+        lam = _eigenvalues_by_index(d, e, a + 1, b + 1)
+        gap = (lam[1:] - lam[:-1]) / np.abs(lam[1:])
+        return a + 1 + int(np.argmax(gap))
+
+    with ThreadPoolExecutor(ranges - 1) as pool:  # the bisections run at once (ctypes releases Python's lock)
+        bounds = [0] + list(pool.map(cut, range(1, ranges))) + [n]
+    if not all(x < y for x, y in zip(bounds[:-1], bounds[1:])):
+        raise RuntimeError(f"dstemr cuts not increasing: {bounds}")
+    return bounds
 
 
 def tail_sum(p):

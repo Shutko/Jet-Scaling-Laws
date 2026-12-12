@@ -28,7 +28,8 @@ def run_all(key, steps=STEPS, workers=1, part=(0, 1)):
     key: the event type (keys.py).
     steps: which of "events", "features", "targets", "spectra" (spectra and tails), "krr", "plots" to run.
     workers: processes for the CPU steps (events, features, targets).
-    part: (i, n): the features and targets steps do seed files i, i + n, i + 2n, ... only (a job array's share).
+    part: (i, n): the features and targets steps do seed files i, i + n, i + 2n, ... only, and the spectra step the
+        sample pairs i, i + n, ... of the list (N, s) over NTK_SIZES then NTK_SAMPLES (a job array's share).
     """
     if "events" in steps:
         make_events(key, layout()["end"], workers)
@@ -37,9 +38,9 @@ def run_all(key, steps=STEPS, workers=1, part=(0, 1)):
     if "targets" in steps:
         make_targets(key, workers, part)
     if "spectra" in steps:
-        for N in NTK_SIZES:
-            for s in range(NTK_SAMPLES):
-                save_spectra(key, N, s)
+        pairs = [(N, s) for N in NTK_SIZES for s in range(NTK_SAMPLES)]
+        for N, s in pairs[part[0] :: part[1]]:
+            save_spectra(key, N, s)
     if "krr" in steps:
         for p_max, n_draws in KRR_DRAWS:
             save_krr_draws(key, p_max, n_draws)

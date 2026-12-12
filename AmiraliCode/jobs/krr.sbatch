@@ -9,5 +9,6 @@
 # The key's KRR draws (KRR_DRAWS in keys.py: 2000 draws at p_max = 1e4, 200 at 1e5, 1e4 test events each) on one H100,
 # one set after the other: about 5 and 35 min. Submit from this folder.
 set -euo pipefail
+export PYTHONUNBUFFERED=1  # the log fills while the job runs
 source rorqual_gpu_env.sh; source key.sh
 cd .. && python pipeline.py --steps krr $KEY

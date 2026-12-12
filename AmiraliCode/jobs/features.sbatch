@@ -9,5 +9,6 @@
 # The key's features and targets, one file per seed file: task i of 16 does the seed files i, i + 16, ... Submit from
 # this folder, after events.sbatch (--dependency=afterok:<its id>).
 set -euo pipefail
+export PYTHONUNBUFFERED=1  # the log fills while the job runs
 source rorqual_env.sh; source key.sh
 cd .. && python pipeline.py --steps features targets --part $SLURM_ARRAY_TASK_ID 16 $KEY

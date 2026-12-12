@@ -22,7 +22,7 @@ run_all(key)                                          pipeline.py
 │  │  └─ spectrum.sytrd_gpu                           K = Q T Qᵀ, T tridiagonal (cuSOLVER); Q's reflectors stay in K's memory
 │  ├─ spectrum.all_eigenvalues (LAPACK sterf, CPU)    all n eigenvalues → λ_k / n → spectra/L4_N<n>_s<s>.npy
 │  ├─ spectrum.qt_vector_gpu                          Qᵀ y on the GPU; then K's memory is freed
-│  ├─ spectrum.target_powers (LAPACK stemr, CPU)      p_j = (z_j · Qᵀy)² / n from T's eigenvectors z_j
+│  ├─ spectrum.target_powers (LAPACK stemr, CPU)      p_j = (z_j · Qᵀy)² / n from T's eigenvectors z_j, in index ranges (stemr_cuts)
 │  └─ spectrum.tail_sum                               T(k) = Σ_{j ≥ k} p_j → tails/<target>/; K-random: p_j = λ_j → tails/K-random/
 ├─ save_krr_draws(key, p_max, n_draws)                one set of KRR draws
 │  ├─ draws → keys.draw_slices, standardized_rows     each draw's training and test rows
@@ -45,7 +45,7 @@ local_rs (r(k)), load_tails, load_krr_draws, krr_table, KRR_final_loss_fn (L(P')
 |---|---|
 | `keys.py` | the key, `event_name`, `kernel_name`, `paths`, the sizes of the study (globals), the row table (`layout`, `sample_slices`, `draw_slices`), the readers (`read_rows`, `standardization`, `normalize_rows`, `standardized_rows`), the command-line flags |
 | `ntk_gpu.py` | the NTK: its recursion (module docstring), `EPS`, `SW2`, `SB2`, `ntk_gpu`, `ntk_diag`, `kernel_panels_gpu` (KRR), `kernel_full_gpu` (the spectrum) |
-| `spectrum.py` | the dense eigensolver: `trusted_k`, `spectrum_gpu` (all eigenvalues), `reduce_gpu`, `sytrd_gpu`, `all_eigenvalues`, `qt_vector_gpu`, `target_powers`, `tail_sum` |
+| `spectrum.py` | the dense eigensolver: `trusted_k`, `spectrum_gpu` (all eigenvalues), `reduce_gpu`, `sytrd_gpu`, `all_eigenvalues`, `qt_vector_gpu`, `target_powers` (dstemr in index ranges, `stemr_ranges`, `stemr_cuts`), `tail_sum` |
 | `krr_gpu.py` | one KRR run: `krr_gpu`, `checkpoints`, `cholesky_train_gpu`, `potrf_gpu`, `train_labels_gpu`, `forward_solve_gpu`, `test_errors_gpu` |
 | `pipeline.py` | `run_all`, the `make_*` and `save_*` steps, the command line |
 | `post_processing.py` | reading the saved files; the means, SEMs, Richardson extrapolations, local exponents, the pooled KRR loss |
