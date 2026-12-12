@@ -1,11 +1,12 @@
 """Everything for one event type, from its key (keys.py): events, features, targets, NTK spectra, tails, KRR draws.
 
 run_all(key) runs the steps in order; each step writes files into paths(key) and skips a file that exists, so a step
-can be run again, or alone (steps=("tails",)). The GPU modules (spectrum.py, krr_gpu.py) and Pythia are imported
+can be run again, or alone (steps=("spectra",)). The GPU modules (spectrum.py, krr_gpu.py) and Pythia are imported
 inside the steps that need them, so that a CPU job imports neither cupy nor pythia8mc.
 
-Command line (jobs/*.sbatch): python pipeline.py --steps spectra tails --process Zqq --ecm 91.188 --alpha-s 0.1365
---alpha-s-running --massive --M 3 --features efpV3D20 --target thrust --depth 4 [--workers 64] [--part i n]
+Command line (jobs/*.sbatch): python pipeline.py --steps spectra --process Zqq --ecm 91.188 --alpha-s 0.1365
+--alpha-s-running --massive --M 3 --features efpV3D20 --target thrust --depth 4 --normalize none --sb2 0.1 [--workers 64]
+[--part i n]; the spectra step makes the spectra and the tails
 """
 
 import re
@@ -25,7 +26,7 @@ def run_all(key, steps=STEPS, workers=1, part=(0, 1)):
 
     Inputs:
     key: the event type (keys.py).
-    steps: which of "events", "features", "targets", "spectra", "tails", "krr", "spectrum_full" to run.
+    steps: which of "events", "features", "targets", "spectra" (spectra and tails), "krr", "plots" to run.
     workers: processes for the CPU steps (events, features, targets).
     part: (i, n): the features and targets steps do seed files i, i + n, i + 2n, ... only (a job array's share).
     """
@@ -35,20 +36,17 @@ def run_all(key, steps=STEPS, workers=1, part=(0, 1)):
         make_features(key, workers, part)
     if "targets" in steps:
         make_targets(key, workers, part)
-    for N in NTK_SIZES:
-        for s in range(NTK_SAMPLES):
-            if "spectra" in steps:
+    if "spectra" in steps:
+        for N in NTK_SIZES:
+            for s in range(NTK_SAMPLES):
                 save_spectra(key, N, s)
-            if "tails" in steps:
-                if "K-random" in KRR_TARGETS:
-                    save_random_tails(key, N, s)
-                if "thrust" in KRR_TARGETS:
-                    save_tails(key, N, s)
-            if "spectrum_full" in steps:
-                save_spectrum_full(key, N, s)
     if "krr" in steps:
         for p_max, n_draws in KRR_DRAWS:
             save_krr_draws(key, p_max, n_draws)
+    if "plots" in steps:
+        from plots.ntk_r_krr import save_all  # imported here: matplotlib is needed only for this step
+
+        save_all(key)
 
 
 # Events, features, targets: one file per seed
@@ -144,96 +142,56 @@ def target_of_seed(key, event_file):
 # NTK spectra and tails, per sample
 
 
-def sample_name(key, n, s, suffix="onlyTop_gpu"):
-    """The file name of sample s with n events: L<depth>_N<n>_s<s>_<suffix>.npy; onlyTop_gpu: the top trusted_k(N)
-    eigenpairs by the GPU (and what is made from them); full_cpu: all eigenvalues, by the CPU's eigh."""
-    return f"L{key['depth']}_N{n}_s{s}_{suffix}.npy"
+def sample_name(key, n, s):
+    """The file name of sample s with n events: L<depth>_N<n>_s<s>.npy, in paths(key)["spectra"] and under each target in
+    paths(key)["tails"]."""
+    return f"L{key['depth']}_N{n}_s{s}.npy"
 
 
 def save_spectra(key, N, s):
-    """The top trusted_k(N) eigenvalues and eigenvectors of NTK sample s of size N and of its half, on the GPU.
+    """The spectrum and both targets' tails of NTK sample s of size N and of its half, one dense eigensolve each.
 
-    Output: for the sample (n = N) and its half (n = N/2), L<depth>_N<n>_s<s>_onlyTop_gpu.npy in paths(key)["spectra"] (the
-    eigenvalues, (m,)) and in paths(key)["eigvecs"] (their unit eigenvectors, (n, m)); both of a pair must be missing
-    for the pair to be computed. The half gets the same m as the sample, so the two combine up to k = m.
+    Output: for the sample (n = N) and its half (n = N/2), L<depth>_N<n>_s<s>.npy (sample_name) in
+    paths(key)["spectra"], all n eigenvalues of K / n largest first (spectrum.spectrum_gpu), and in
+    paths(key)["tails"] / <target> for the labelled target and K-random, T(1), ..., T(n) (spectrum.tail_sum). A pair
+    whose spectrum file exists is skipped.
+
+    Method: one reduction per matrix (spectrum.reduce_gpu); the eigenvalues from it (all_eigenvalues); the labelled
+    target's powers from Q^T y (qt_vector_gpu, then the reflectors are freed) and T's eigenvectors (target_powers);
+    K-random's powers are the eigenvalues. Two identities are checked on the way: the eigenvalues sum to the mean of
+    K(x, x) (the trace), and |Q^T y| = |y|.
+    Stops: if a half's size is itself a sample size (its file name would clash), or if an identity fails.
     """
-    from spectrum import spectrum_gpu, trusted_k  # imported here: cupy
+    import cupy as cp
+    from ntk_gpu import EPS, ntk_diag
+    from spectrum import all_eigenvalues, qt_vector_gpu, reduce_gpu, target_powers, tail_sum
 
-    p, mean, sd = paths(key), *standardization(key)[:2]
-    assert N // 2 not in NTK_SIZES, f"the half's file (n = {N // 2}) would clash with the samples of size {N // 2}"
-    for rows in sample_slices(N, s):
-        name = sample_name(key, rows.stop - rows.start, s)
-        if (p["spectra"] / name).exists() and (p["eigvecs"] / name).exists():
-            print(p["spectra"] / name, "and its eigenvectors exist, skipped")
-            continue
-        X, _ = standardized_rows(key, rows, mean, sd, 0.0)
-        lam, U = spectrum_gpu(X, trusted_k(N), key["depth"])
-        for folder, array in ((p["spectra"], lam), (p["eigvecs"], U)):
-            folder.mkdir(parents=True, exist_ok=True)
-            np.save(folder / name, array)
-        print(p["spectra"] / name, p["eigvecs"] / name)
-
-
-def save_spectrum_full(key, N, s):
-    """All n eigenvalues of NTK sample s of size N and of its half (spectrum_full): L<depth>_N<n>_s<s>_full_cpu.npy in
-    paths(key)["spectra"]. Needs a GPU and CPU memory for the full matrix (8 n^2 bytes)."""
-    from spectrum import spectrum_full  # imported here: cupy
-
-    p, mean, sd = paths(key), *standardization(key)[:2]
-    for rows in sample_slices(N, s):
-        out = p["spectra"] / sample_name(key, rows.stop - rows.start, s, "full_cpu")
-        if out.exists():
-            print(out, "exists, skipped")
-            continue
-        X, _ = standardized_rows(key, rows, mean, sd, 0.0)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        np.save(out, spectrum_full(X, key["depth"]))
-        print(out)
-
-
-def save_random_tails(key, N, s):
-    """The K-random target's tail T(k) = sum_{j >= k} lambda_j, k = 1, ..., m, on NTK sample s of size N and on its half,
-    from the GPU spectra: L<depth>_N<n>_s<s>_onlyTop_gpu.npy in paths(key)["tails"] / "K-random".
-
-    Method: the n eigenvalues sum to the trace of K / n, the mean of K(x, x) over the events (ntk_diag), so
-    T(k) = trace - sum_{j < k} lambda_j (tail_from_head); the GPU spectra hold the top m eigenvalues only.
-    """
-    from ntk_gpu import ntk_diag
-    from spectrum import tail_from_head
-
-    p, mean, sd = paths(key), *standardization(key)[:2]
-    out_dir = p["tails"] / "K-random"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for rows in sample_slices(N, s):
-        name = sample_name(key, rows.stop - rows.start, s)
-        if (out_dir / name).exists():
-            print(out_dir / name, "exists, skipped")
-            continue
-        X, _ = standardized_rows(key, rows, mean, sd, 0.0)
-        np.save(out_dir / name, tail_from_head(np.load(p["spectra"] / name), ntk_diag(X, key["depth"]).mean()))
-        print(out_dir / name)
-
-
-def save_tails(key, N, s):
-    """The labelled target's tail T(k) = sum_{j >= k} p_j, k = 1, ..., m, on NTK sample s of size N and on its half,
-    from the GPU eigenvectors: L<depth>_N<n>_s<s>_onlyTop_gpu.npy in paths(key)["tails"] / <target>.
-
-    Method: p_j = (u_j . (y - y_mean))^2 / n (target_power); the n modes' powers sum to mean((y - y_mean)^2), so
-    T(k) = that total - sum_{j < k} p_j (tail_from_head).
-    """
-    from spectrum import tail_from_head, target_power
-
+    assert N // 2 not in NTK_SIZES, "a half's size equals a sample size: the files would clash"
     p, (mean, sd, y_mean) = paths(key), standardization(key)
-    out_dir = p["tails"] / key["target"]
-    out_dir.mkdir(parents=True, exist_ok=True)
     for rows in sample_slices(N, s):
-        name = sample_name(key, rows.stop - rows.start, s)
-        if (out_dir / name).exists():
-            print(out_dir / name, "exists, skipped")
+        n = rows.stop - rows.start
+        name = sample_name(key, n, s)
+        if (p["spectra"] / name).exists():
+            print(p["spectra"] / name, "exists, skipped")
             continue
-        _, y = standardized_rows(key, rows, mean, sd, y_mean)  # y is centred already
-        np.save(out_dir / name, tail_from_head(target_power(np.load(p["eigvecs"] / name), y), np.mean(y**2)))
-        print(out_dir / name)
+        X, y = standardized_rows(key, rows, mean, sd, y_mean)  # y is centred already
+        t = time.perf_counter()
+        trace = float(ntk_diag(cp.asarray(X), key["depth"], sb2=key["sb2"]).mean())  # mean K(x, x) = sum of the eigenvalues of K / n
+        d, e, K, tau = reduce_gpu(X, key["depth"], key["sb2"])
+        del X
+        lam = all_eigenvalues(d, e) / n
+        assert abs(lam.sum() - trace) <= 1e3 * n * EPS * trace, "the eigenvalues do not sum to the trace"
+        q = qt_vector_gpu(K, tau, y)
+        del K, tau
+        cp.get_default_memory_pool().free_all_blocks()
+        assert abs(np.linalg.norm(q) - np.linalg.norm(y)) <= 1e3 * n * EPS * np.linalg.norm(y), "Q^T y changed the norm of y"
+        tails = {key["target"]: tail_sum(target_powers(d, e, q)), "K-random": tail_sum(lam)}
+        for target, T in tails.items():
+            (p["tails"] / target).mkdir(parents=True, exist_ok=True)
+            np.save(p["tails"] / target / name, T)
+        p["spectra"].mkdir(parents=True, exist_ok=True)
+        np.save(p["spectra"] / name, lam)
+        print(p["spectra"] / name, f"and the tails, {time.perf_counter() - t:.0f} s")
 
 
 # KRR draws
@@ -270,7 +228,7 @@ def save_krr_draws(key, p_max, n_draws):
 
     Output: L<depth>_P<p_max>_NT<n_test>_gpu.npz in paths(key)["krr"], holding P_array (the checkpoints P'),
     L_<target> for each target in KRR_TARGETS (shape (n_draws, len(P_array)): row k is draw k's loss at each P'),
-    seconds (each draw's time in krr_gpu), p_max, n_test, n_draws and depth. Skipped if it exists.
+    seconds (each draw's time in krr_gpu), p_max, n_test, n_draws, depth, sb2 and normalize. Skipped if it exists.
 
     Method: krr_gpu on each draw in turn, while the next draw's events are read and standardized (read_ahead).
     """
@@ -286,13 +244,14 @@ def save_krr_draws(key, p_max, n_draws):
     seconds = []
     for X_train, y_train, X_test, y_test in read_ahead(draws(key, p_max, n_draws, mean, sd, y_mean)):
         t = time.perf_counter()
-        res = krr_gpu(X_train, y_train, X_test, y_test, key["depth"], KRR_TARGETS)
+        res = krr_gpu(X_train, y_train, X_test, y_test, key["depth"], key["sb2"], KRR_TARGETS)
         seconds.append(time.perf_counter() - t)
         for target in L:
             L[target].append(res["L_" + target])
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(out, P_array=res["P_array"], seconds=np.array(seconds), p_max=p_max, n_test=KRR_N_TEST, n_draws=n_draws,
-             depth=key["depth"], **{"L_" + t: np.array(v) for t, v in L.items()})
+             depth=key["depth"], sb2=key["sb2"], normalize=key["normalize"],
+             **{"L_" + t: np.array(v) for t, v in L.items()})
     print(out, f"{n_draws} draws, {sum(seconds) / 60:.1f} min in krr_gpu")
 
 
@@ -300,7 +259,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--steps", nargs="+", default=STEPS, choices=STEPS + ("spectrum_full",))
+    parser.add_argument("--steps", nargs="+", default=STEPS, choices=STEPS)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--part", type=int, nargs=2, default=(0, 1), metavar=("I", "N"))
     key_from_args(parser)

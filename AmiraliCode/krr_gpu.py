@@ -22,10 +22,10 @@ import numpy as np
 from cupy_backends.cuda.libs import cublas, cusolver
 from cupyx.scipy.linalg import solve_triangular
 
-from ntk_gpu import EPS, kernel_panels_gpu, ntk_diag, ntk_gpu
+from ntk_gpu import EPS, SB2, kernel_panels_gpu, ntk_diag, ntk_gpu
 
 
-def krr_gpu(X_train, y_train, X_test, y_test, depth=4, targets=("thrust", "K-random"), panel_width=2048,
+def krr_gpu(X_train, y_train, X_test, y_test, depth=4, sb2=SB2, targets=("thrust", "K-random"), panel_width=2048,
             chunk=10_000, skip_e2=True):
     """One KRR run: the loss L(P') of each target at the checkpoints P' up to P, and its SEM over the test events.
 
@@ -34,7 +34,7 @@ def krr_gpu(X_train, y_train, X_test, y_test, depth=4, targets=("thrust", "K-ran
     y_train: their centred labels, (P,).
     X_test: the n test events, the same way, (n, n0); none may also be a training event.
     y_test: their centred labels, (n,).
-    depth: the number of hidden layers (ntk_gpu).
+    depth, sb2: the number of hidden layers and the bias variance (ntk_gpu).
     targets: "thrust" (the labelled target) and/or "K-random" (KRR_TARGETS in keys.py).
     panel_width: the columns per panel of the Cholesky factor (kernel_panels_gpu); memory and speed, not results.
     chunk: the test events whose errors are computed at once; memory, not results.
@@ -52,7 +52,7 @@ def krr_gpu(X_train, y_train, X_test, y_test, depth=4, targets=("thrust", "K-ran
     # copied to the GPU, which computes the kernel; y_train and y_test stay numpy arrays (the functions below copy
     # them over)
     X_train, X_test = cp.asarray(X_train, dtype=np.float64), cp.asarray(X_test, dtype=np.float64)
-    L_panels, rho = cholesky_train_gpu(X_train, depth, panel_width)
+    L_panels, rho = cholesky_train_gpu(X_train, depth, sb2, panel_width)
     z = train_labels_gpu(L_panels, y_train, panel_width)
     # From here on: the test events, a chunk at a time, for the targets.
     n = len(X_test)
@@ -70,7 +70,7 @@ def krr_gpu(X_train, y_train, X_test, y_test, depth=4, targets=("thrust", "K-ran
     for i in range(0, n, chunk):
         c = slice(i, i + chunk)  # this chunk: the test events i, ..., i + chunk - 1 (fewer in the last chunk)
         # err2[target][j, m] = e^2 of the chunk's m-th test event at P' = P_array[j], a cupy array per target
-        err2 = test_errors_gpu(L_panels, X_train, X_test[c], P_array, targets, z, y_test[c], depth, panel_width)
+        err2 = test_errors_gpu(L_panels, X_train, X_test[c], P_array, targets, z, y_test[c], depth, sb2, panel_width)
         for target in targets:
             sum1[target] += err2[target].sum(axis=1)
             sum2[target] += (err2[target] ** 2).sum(axis=1)
@@ -98,12 +98,12 @@ def checkpoints(P_max, per_decade=60):
     return np.unique(np.round(grid).astype(int))
 
 
-def cholesky_train_gpu(X, depth=4, panel_width=2048, rows=8192):
+def cholesky_train_gpu(X, depth=4, sb2=SB2, panel_width=2048, rows=8192):
     """The Cholesky factorization K_P = L L^T of the training events' NTK matrix, in panels, and rho.
 
     Inputs:
     X: the P training events, standardized, one per row: a float64 cupy array (P, n0).
-    depth, panel_width, rows: as in kernel_panels_gpu.
+    depth, sb2, panel_width, rows: as in kernel_panels_gpu.
 
     Output:
     L_panels: L, lower triangular, as a list of panels laid out like kernel_panels_gpu's (zeros above the diagonal of
@@ -114,7 +114,7 @@ def cholesky_train_gpu(X, depth=4, panel_width=2048, rows=8192):
     below it, subtract their contribution from the later panels. Stops if K_P is not positive definite in float64,
     or if some rho is at most P EPS, within rounding of 0.
     """
-    L_panels = kernel_panels_gpu(X, depth, panel_width, rows)  # K_P's panels for now; they become L in place
+    L_panels = kernel_panels_gpu(X, depth, sb2, panel_width, rows)  # K_P's panels for now; they become L in place
     # With the panel's b events as block 1 and the later events as block 2, K_P = [[K_11, K_21^T], [K_21, K_22]] and
     # L = [[L_11, 0], [L_21, L_22]] give K_11 = L_11 L_11^T, K_21 = L_21 L_11^T and K_22 - L_21 L_21^T = L_22 L_22^T.
     for k, panel in enumerate(L_panels):
@@ -141,7 +141,7 @@ def cholesky_train_gpu(X, depth=4, panel_width=2048, rows=8192):
                            alpha=-1.0, beta=1.0)
     # rho[a] = L_aa^2 / K(x_a, x_a), with L_aa read off the diagonals of the panels' top squares
     L_aa = cp.concatenate([cp.diagonal(p[: p.shape[1]]) for p in L_panels])
-    rho = cp.asnumpy(L_aa**2 / ntk_diag(X, depth))
+    rho = cp.asnumpy(L_aa**2 / ntk_diag(X, depth, sb2=sb2))
     # L_aa^2 is a sum of a <= P terms, so its rounding error is of order a EPS <= P EPS: a rho below P EPS could be
     # pure rounding, and the run stops. This floor is preliminary: the measured noise of the smallest rho was larger
     # (TODO.md, a better uncertainty for rho), so a rho that passes is not necessarily safe.
@@ -215,8 +215,8 @@ def forward_solve_gpu(L_panels, B, panel_width=2048):
     return B
 
 
-def test_errors_gpu(L_panels, X_train, X_test, P_array, targets, z=None, y_test=None, depth=4, panel_width=2048,
-                    rows=2048):
+def test_errors_gpu(L_panels, X_train, X_test, P_array, targets, z=None, y_test=None, depth=4, sb2=SB2,
+                    panel_width=2048, rows=2048):
     """Each test event's squared error e^2 at the training sizes P' in P_array, for several targets at once.
 
     Inputs:
@@ -227,7 +227,7 @@ def test_errors_gpu(L_panels, X_train, X_test, P_array, targets, z=None, y_test=
     targets: a tuple of "thrust" and/or "K-random" (keys.py).
     z: train_labels_gpu's z = L^{-1} y_train; "thrust" only.
     y_test: the n centred test labels (numpy); "thrust" only.
-    depth, panel_width: as given to cholesky_train_gpu.
+    depth, sb2, panel_width: as given to cholesky_train_gpu.
     rows: training events per block of k; sets memory, not results.
 
     Output:
@@ -245,7 +245,7 @@ def test_errors_gpu(L_panels, X_train, X_test, P_array, targets, z=None, y_test=
     # not needed.
     k = cp.empty((P, n))
     for r in range(0, P, rows):
-        k[r : r + rows] = ntk_gpu(X_train[r : r + rows], X_test, depth)
+        k[r : r + rows] = ntk_gpu(X_train[r : r + rows], X_test, depth, sb2=sb2)
     W = forward_solve_gpu(L_panels, k, panel_width)  # W = L^{-1} k, written over k
     # M[j, a] = 1 if training event a is among the first P' = P_array[j] events (a < P'), else 0
     M = (cp.arange(P) < cp.asarray(P_array)[:, None]).astype(np.float64)
@@ -256,7 +256,7 @@ def test_errors_gpu(L_panels, X_train, X_test, P_array, targets, z=None, y_test=
         out["thrust"] = (f - cp.asarray(y_test, dtype=np.float64)) ** 2
     if "K-random" in targets:
         W *= W  # w_a(x_i)^2, in place
-        err2 = ntk_diag(X_test, depth) - M @ W  # K(x_i, x_i) - sum_{a < P'} w_a(x_i)^2, with P' = P_array[j]
+        err2 = ntk_diag(X_test, depth, sb2=sb2) - M @ W  # K(x_i, x_i) - sum_{a < P'} w_a(x_i)^2, with P' = P_array[j]
         # a squared distance, so it must not be negative. Each row's smallest e^2 is found on the GPU and tested on
         # the CPU: (err2 < 0).any(axis=1), a reduction over a true/false cupy array, fails to compile with our CUDA
         # 12.6, while .min(axis=1) works.

@@ -2,12 +2,16 @@
 
 A key is a dict of the physics choices that define an event type:
     dict(process="Zqq", ecm=91.188, alpha_s=0.1365, alpha_s_running=True, massless=False, M=3, features="efpV3D20",
-         target="thrust", depth=4)
+         target="thrust", depth=4, normalize="none", sb2=0.1)
 process, ecm, alpha_s and alpha_s_running set the Pythia events, and massless whether the quarks are massless (Pythia's
 masses otherwise: u, d 0.33, s 0.5, c 1.5, b 4.8 GeV); M is the multiplicity of the parton snapshot taken
 from each event; features names the EFP set (efpV<V>D<D>: multigraphs of at most V vertices and D edges); target is
 the labelled target (thrust; the K-random target, defined by the kernel alone, needs no choice: KRR_TARGETS); depth
-is the number of hidden layers of the ReLU network whose NTK is used. The sizes of the study are the globals below, the same for every key.
+is the number of hidden layers of the ReLU network whose NTK is used; normalize says whether each standardized
+feature vector is then scaled to a fixed norm ("none": no, the default; "1"; "sqrt_n0": sqrt of the number of
+features); sb2 is the bias variance sigma_b^2 of the network (ntk_gpu.SB2 = 0.1 by default; 0 to drop the bias). The
+usual pairs: normalize "1" with sb2 0, or "sqrt_n0" with sb2 0.1. The sizes of the study are the globals below, the
+same for every key.
 
 The events of a key form one table of rows: row i is the i-th M-particle event over the seed files in seed order
 (seed file k holds about 1e5 events; the events without M - 2 emissions have no row). Its blocks, in order
@@ -29,20 +33,30 @@ DATA = Path(__file__).resolve().parent / "data"
 
 # The sizes of the study
 N_STD = 1_000_000  # held-out standardization event count
-NTK_SIZES, NTK_SAMPLES = (80_000, 10_000, 3_000, 1_000), 10  # NTK sample sizes N, and samples per size (each with its half)
+NTK_SIZES, NTK_SAMPLES = (100_000, 30_000, 10_000, 3_000, 1_000), 10  # NTK sample sizes N, and samples per size (each with its half)
 KRR_DRAWS = ((10_000, 2000), (100_000, 200))  # KRR: (p_max, number of draws) per set
 KRR_N_TEST = 10_000  # test events per draw
 KRR_TARGETS = ("thrust", "K-random")  # what each draw computes: "thrust" stands for the key's labelled target
 EVENTS_PER_SEED = 100_000  # Pythia events per seed file
-STEPS = ("events", "features", "targets", "spectra", "tails", "krr")  # run_all's default steps (pipeline.py)
+STEPS = ("events", "features", "targets", "spectra", "krr", "plots")  # run_all's default steps (pipeline.py)
 
-KEY_FIELDS = ("process", "ecm", "alpha_s", "alpha_s_running", "massless", "M", "features", "target", "depth")
+KEY_FIELDS = ("process", "ecm", "alpha_s", "alpha_s_running", "massless", "M", "features", "target", "depth", "normalize",
+              "sb2")
+NORMALIZE = ("none", "1", "sqrt_n0")  # the values of a key's normalize field
 
 
 def event_name(key):
     """The name of the key's events, e.g. Zqq_E91.188_as0.1365running_massive: the key fields the events depend on."""
     return (f"{key['process']}_E{key['ecm']}_as{key['alpha_s']}" + ("running" if key["alpha_s_running"] else "fixed")
             + ("_massless" if key["massless"] else "_massive"))
+
+
+def kernel_name(key):
+    """The name of the key's kernel inputs: the normalization and the bias variance, e.g. std_sb0.1 (standardized only,
+    sigma_b^2 = 0.1), norm1_sb0, normsqrtn0_sb0.1."""
+    assert key["normalize"] in NORMALIZE, key["normalize"]
+    norm = {"none": "std", "1": "norm1", "sqrt_n0": "normsqrtn0"}[key["normalize"]]
+    return f"{norm}_sb{key['sb2']:g}"
 
 
 def paths(key):
@@ -52,20 +66,20 @@ def paths(key):
     events: seed<k>.npz, the Pythia events.
     features: seed<k>.npy, the EFPs of the M-particle snapshot of seed file k, one row per event.
     targets: seed<k>.npy, the labelled target of the same rows.
-    spectra, eigvecs: L<depth>_N<n>_s<s>_onlyTop_gpu.npy, the top eigenvalues and eigenvectors of sample s of size n;
-        spectra also holds L<depth>_N<n>_s<s>_full_cpu.npy, all eigenvalues, when asked for.
-    tails: <target>/L<depth>_N<n>_s<s>_onlyTop_gpu.npy, the target's tail T(k); K-random/ for the K-random target.
-    krr: L<depth>_P<p_max>_NT<n_test>_gpu.npz, the losses of a set of KRR draws.
+    spectra: <kernel_name>/L<depth>_N<n>_s<s>.npy, all n eigenvalues of K / n of sample s of size n, largest first.
+    tails: <kernel_name>/<target>/L<depth>_N<n>_s<s>.npy, the target's tail T(1), ..., T(n); K-random/ for the
+        K-random target.
+    krr: <kernel_name>/<target>/L<depth>_P<p_max>_NT<n_test>_gpu.npz, the losses of a set of KRR draws.
     """
     ev, M, f, t = event_name(key), f"M{key['M']}", key["features"], key["target"]
+    kern = kernel_name(key)
     return dict(
         events=DATA / "events" / ev,
         features=DATA / "features" / ev / M / f,
         targets=DATA / "targets" / ev / M / t,
-        spectra=DATA / "spectra" / ev / M / f,
-        eigvecs=DATA / "eigvecs" / ev / M / f,
-        tails=DATA / "tails" / ev / M / f,
-        krr=DATA / "krr" / ev / M / f / t,
+        spectra=DATA / "spectra" / ev / M / f / kern,
+        tails=DATA / "tails" / ev / M / f / kern,
+        krr=DATA / "krr" / ev / M / f / kern / t,
     )
 
 
@@ -164,20 +178,33 @@ def standardization(key):
     return mean, sd, read_rows(p["targets"], std).mean()
 
 
+def normalize_rows(X, normalize):
+    """X with each row scaled to the norm that `normalize` names (a key's field): "none" leaves X as it is, "1" and
+    "sqrt_n0" give each row the norm 1 or sqrt(n0), n0 the number of columns. Stops on a zero row."""
+    if normalize == "none":
+        return X
+    c = {"1": 1.0, "sqrt_n0": np.sqrt(X.shape[1])}[normalize]
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    assert (norms > 0).all(), "a row of zeros cannot be normalized"
+    return X * (c / norms)
+
+
 def standardized_rows(key, rows, mean, sd, y_mean):
-    """The standardized features and centred labels of the table's rows in the slice `rows`: X (len(rows), n0), y (len(rows),).
+    """The standardized, then normalized (normalize_rows, by the key's normalize field), features and the centred
+    labels of the table's rows in the slice `rows`: X (len(rows), n0), y (len(rows),).
 
     Inputs:
     rows: a slice of the row table (sample_slices, draw_slices).
     mean, sd, y_mean: standardization(key)'s.
     """
     p = paths(key)
-    return (read_rows(p["features"], rows) - mean) / sd, read_rows(p["targets"], rows) - y_mean
+    X = normalize_rows((read_rows(p["features"], rows) - mean) / sd, key["normalize"])
+    return X, read_rows(p["targets"], rows) - y_mean
 
 
 def key_from_args(parser):
     """Adds the key's fields to an argparse parser as required flags (--process, --ecm, --alpha-s, --alpha-s-running or
-    --alpha-s-fixed, --massless or --massive, --M, --features, --target, --depth)."""
+    --alpha-s-fixed, --massless or --massive, --M, --features, --target, --depth, --normalize, --sb2)."""
     parser.add_argument("--process", required=True)
     parser.add_argument("--ecm", type=float, required=True)
     parser.add_argument("--alpha-s", type=float, required=True)
@@ -191,6 +218,8 @@ def key_from_args(parser):
     parser.add_argument("--features", required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--depth", type=int, required=True)
+    parser.add_argument("--normalize", choices=NORMALIZE, required=True)
+    parser.add_argument("--sb2", type=float, required=True)
 
 
 def key_of(args):

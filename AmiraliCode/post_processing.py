@@ -1,8 +1,9 @@
 """Reading the saved spectra, tails and KRR draws of a key, and the quantities the plots show.
 
-Spectra: lambda_{s,k}(N), the eigenvalues of sample s of size N (spectrum.py), one row per sample; their mean over
-the samples with its SEM; the Richardson extrapolation lambda^inf_k = 2 lambda_k(N) - lambda_k(N/2) from a sample
-and its half, which cancels the 1/N term of the mean's N-dependence. Local exponents: a(k) is the slope -alpha of the
+Spectra: lambda_{s,k}(N), all N eigenvalues of sample s of size N (spectrum.py), one row per sample; their mean over
+the samples with its SEM; the Richardson extrapolation lambda^inf_k = 2 lambda_k(N) - lambda_k(N/2), k <= N/2, from
+a sample and its half, which cancels the 1/N term of the mean's N-dependence. A spectrum is trusted for
+k <= N/30 (spectrum.trusted_k): the fits and the local exponents stay inside it. Local exponents: a(k) is the slope -alpha of the
 least-squares line through (ln k', ln lambda_k') over the window k / sqrt(2) <= k' <= sqrt(2) k; r(k) is the slope of
 ln sqrt(T(k')) against ln lambda_k' over the same window (the r plots). SEMs over the samples use 1/(S - 1).
 
@@ -13,7 +14,6 @@ loss at every P' <= p_max), and its uncertainty, the SEM over the draws (Amir, 2
 import numpy as np
 
 from keys import KRR_DRAWS, KRR_N_TEST, NTK_SAMPLES, paths
-from spectrum import tail_sum
 
 PER_DECADE, J_MIN, WINDOW = 1000, 3, np.sqrt(2)  # window centres per decade, the first centre, the window's half-width factor
 
@@ -21,43 +21,41 @@ PER_DECADE, J_MIN, WINDOW = 1000, 3, np.sqrt(2)  # window centres per decade, th
 # Spectra
 
 
-def load_spectra(key, N, suffix="onlyTop_gpu"):
-    """lambda_{s,k}(N) of the NTK_SAMPLES samples with N events: an array (NTK_SAMPLES, m), row s sample s.
+def load_spectra(key, N):
+    """lambda_{s,k}(N) of the NTK_SAMPLES samples with N events: an array (NTK_SAMPLES, N), row s sample s.
 
     Inputs:
     N: the sample size (one of NTK_SIZES), or a half's size: the files are named by their own n (pipeline.sample_name).
-    suffix: "onlyTop_gpu" (m = trusted_k of the sample's size, also for its half) or "full_cpu" (m = N).
     """
-    return np.stack([np.load(paths(key)["spectra"] / f"L{key['depth']}_N{N}_s{s}_{suffix}.npy")
-                     for s in range(NTK_SAMPLES)])
+    return np.stack([np.load(paths(key)["spectra"] / f"L{key['depth']}_N{N}_s{s}.npy") for s in range(NTK_SAMPLES)])
 
 
-def spectrum_mean(key, N, relative=False, suffix="onlyTop_gpu"):
-    """The mean over the samples of lambda_k(N) and its SEM: two arrays (m,).
+def spectrum_mean(key, N, relative=False):
+    """The mean over the samples of lambda_k(N) and its SEM: two arrays (N,).
 
     Inputs:
     relative: True divides each sample's lambda_k by its own lambda_1 first (the SEM then includes lambda_1's scatter).
     """
-    lam = load_spectra(key, N, suffix)
+    lam = load_spectra(key, N)
     if relative:
         lam = lam / lam[:, :1]
     return lam.mean(axis=0), lam.std(axis=0, ddof=1) / np.sqrt(len(lam))
 
 
-def richardson_samples(key, N, suffix="onlyTop_gpu"):
-    """lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2) of each sample, from the sample and its half: (NTK_SAMPLES, m).
+def richardson_samples(key, N):
+    """lambda^inf_{s,k} = 2 lambda_{s,k}(N) - lambda_{s,k}(N/2) of each sample, from the sample and its half, for
+    k <= N/2: (NTK_SAMPLES, N/2).
 
     Inputs:
-    N: the sample size, not the half's. m is the half's number of eigenvalues (N/2 for "full_cpu").
+    N: the sample size, not the half's.
     """
-    lam = load_spectra(key, N, suffix)[:, : N // 2]
-    return 2 * lam - load_spectra(key, N // 2, suffix)
+    return 2 * load_spectra(key, N)[:, : N // 2] - load_spectra(key, N // 2)
 
 
-def richardson_mean(key, N, relative=False, suffix="onlyTop_gpu"):
-    """The mean over the samples of lambda^inf_{s,k} (richardson_samples) and its SEM: two arrays (m,); relative as in
-    spectrum_mean."""
-    lam_inf = richardson_samples(key, N, suffix)
+def richardson_mean(key, N, relative=False):
+    """The mean over the samples of lambda^inf_{s,k} (richardson_samples) and its SEM: two arrays (N/2,); relative as
+    in spectrum_mean."""
+    lam_inf = richardson_samples(key, N)
     if relative:
         lam_inf = lam_inf / lam_inf[:, :1]
     return lam_inf.mean(axis=0), lam_inf.std(axis=0, ddof=1) / np.sqrt(len(lam_inf))
@@ -130,30 +128,21 @@ def local_rs(lam_samples, T_samples, ks):
 
 
 def load_tails(key, N, target):
-    """T_{s,k}, a target's tail on each sample with N events (pipeline.save_tails, save_random_tails): (NTK_SAMPLES, m).
+    """T_{s,k}, a target's tail T(k) = sum_{j >= k} p_j on each sample with N events (pipeline.save_spectra):
+    (NTK_SAMPLES, N).
 
     Inputs:
     N: the sample size or a half's size (files named by their own n).
     target: the key's labelled target, or "K-random".
     """
-    return np.stack([np.load(paths(key)["tails"] / target / f"L{key['depth']}_N{N}_s{s}_onlyTop_gpu.npy")
+    return np.stack([np.load(paths(key)["tails"] / target / f"L{key['depth']}_N{N}_s{s}.npy")
                      for s in range(NTK_SAMPLES)])
 
 
 def richardson_tails(key, N, target):
-    """T^inf_{s,k} = 2 T_{s,k}(N) - T_{s,k}(N/2) of each sample, from the saved tails of the sample and its half:
-    (NTK_SAMPLES, m); N the sample size, not the half's."""
-    return 2 * load_tails(key, N, target) - load_tails(key, N // 2, target)
-
-
-def tail_samples_full(key, N):
-    """The K-random tail T_{s,k}(N) = sum_{j >= k} lambda_{s,j}(N), k = 1, ..., N, from the full spectra (tail_sum): (NTK_SAMPLES, N)."""
-    return np.array([tail_sum(x) for x in load_spectra(key, N, "full_cpu")])
-
-
-def richardson_tails_full(key, N):
-    """T^inf_{s,k} = 2 T_{s,k}(N) - T_{s,k}(N/2) from the full spectra of each sample and its half: (NTK_SAMPLES, N/2)."""
-    return 2 * tail_samples_full(key, N)[:, : N // 2] - tail_samples_full(key, N // 2)
+    """T^inf_{s,k} = 2 T_{s,k}(N) - T_{s,k}(N/2) of each sample, from the saved tails of the sample and its half, for
+    k <= N/2: (NTK_SAMPLES, N/2); N the sample size, not the half's."""
+    return 2 * load_tails(key, N, target)[:, : N // 2] - load_tails(key, N // 2, target)
 
 
 # KRR
@@ -166,22 +155,21 @@ def load_krr_draws(key):
             for p_max, _ in KRR_DRAWS]
 
 
-def KRR_final_loss_fn(key, target):
-    """The loss L(P') at each checkpoint P' and its SEM over the draws, pooling the sets of draws that reach P'.
+def krr_table(key, target):
+    """All the draws' losses in one table, pooling the sets of draws (load_krr_draws).
 
     Inputs:
     target: "thrust" (the key's labelled target) or "K-random".
 
     Output:
     P_array: the checkpoints P' of the set with the largest p_max.
-    L: the mean of the draws' losses at each P'.
-    SEM: L's standard error: the sample standard deviation of the draws' losses (1/(n - 1)) over sqrt(n).
-    n: the number of draws at each P'.
+    table: (all draws, len(P_array)), a row per draw and a column per P', blank (NaN) where the draw's set has its
+        p_max below P'.
 
-    Method: one table of all the draws' losses, a row per draw and a column per P', blank (NaN) where a set's p_max
-    is below P'; then the mean, the standard deviation and the count of each column, blanks left out. For p_max values
-    that are powers of ten, a smaller p_max's checkpoints are the first ones of a larger p_max's (krr_gpu.checkpoints),
-    so a set fills the first columns; checked here.
+    Method: for p_max values that are powers of ten, a smaller p_max's checkpoints are the first ones of a larger
+    p_max's (krr_gpu.checkpoints), so a set fills the first columns; checked here.
+    Stops: if two sets share a p_max, differ in n_test or depth, have checkpoints that are not the first ones of the
+    largest set's, or hold a loss that is not a number.
     """
     sets = sorted(load_krr_draws(key), key=lambda d: len(d["P_array"]))  # the set with the largest p_max last
     P_array = sets[-1]["P_array"]
@@ -196,7 +184,44 @@ def KRR_final_loss_fn(key, target):
         padded = np.full((len(L_set), len(P_array)), np.nan)  # NaN at the P' above this set's p_max
         padded[:, :m] = L_set
         rows.append(padded)
-    table = np.concatenate(rows)
+    return P_array, np.concatenate(rows)
+
+
+def KRR_final_loss_fn(key, target):
+    """The loss L(P') at each checkpoint P' and its SEM over the draws, pooling the sets of draws that reach P'.
+
+    Inputs:
+    target: "thrust" (the key's labelled target) or "K-random".
+
+    Output:
+    P_array: the checkpoints P' (krr_table).
+    L: the mean of the draws' losses at each P'.
+    SEM: L's standard error: the sample standard deviation of the draws' losses (1/(n - 1)) over sqrt(n).
+    n: the number of draws at each P'.
+    """
+    P_array, table = krr_table(key, target)
     n = (~np.isnan(table)).sum(axis=0)  # the draws at each P': the column's entries that are not NaN
     # np.nanmean, np.nanstd: the mean and the standard deviation, leaving out NaN
     return P_array, np.nanmean(table, axis=0), np.nanstd(table, axis=0, ddof=1) / np.sqrt(n), n
+
+
+def weighted_fit(x, y, sigma):
+    """(slope, intercept, slope's standard error) of the least-squares line through the points (x, y) with weights
+    1 / sigma^2; the error comes from the sigmas alone (the covariance is not rescaled by the residuals), so it is the
+    uncertainty of a fit to a mean curve whose error bars are the sigmas, as if the points were independent."""
+    (slope, intercept), cov = np.polyfit(x, y, 1, w=1 / sigma, cov="unscaled")
+    return slope, intercept, np.sqrt(cov[0, 0])
+
+
+def fit_gamma(P, L, p_range=(50, 1000)):
+    """(gamma, ln C) of L(P') = C P'^(-gamma) on P_min <= P' <= P_max: the least-squares line through the points
+    (ln P', ln L(P')) at the checkpoints P in the window.
+
+    Inputs:
+    P: the checkpoints (krr_table's P_array).
+    L: the loss at each checkpoint, e.g. the mean over the draws.
+    p_range: (P_min, P_max).
+    """
+    m = (P >= p_range[0]) & (P <= p_range[1])
+    slope, intercept = np.polyfit(np.log(P[m]), np.log(L[m]), 1)
+    return -slope, intercept

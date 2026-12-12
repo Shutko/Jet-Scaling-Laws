@@ -1,21 +1,25 @@
-"""The NTK spectrum of a sample of events: the top eigenpairs on the GPU, the full spectrum on the CPU, and the tails.
+"""All n eigenvalues of the NTK matrix of n events, and the powers p_j of a target in all n modes, on one H100.
 
-For n standardized events x_1, ..., x_n (keys.py), the spectrum is the eigenvalues lambda_1 >= ... >= lambda_n of
-K_ij = K(x_i, x_j) / n (K the NTK, ntk_gpu.py), with unit eigenvectors u_1, ..., u_n. The 1/n makes
-(1/n) sum_j K(x_i, x_j) phi(x_j) the sample estimate of the integral of K(x_i, x') phi(x') over the event density,
-so the lambda_k estimate the kernel's eigenvalues. A spectrum of n events is trusted for k <= trusted_k(n) = n/30.
+Route: K is built in full on the GPU (ntk_gpu.kernel_full_gpu, 8 n^2 bytes: 80 GB at n = 1e5), reduced in place to a
+tridiagonal T = Q^T K Q by Householder reflections (cuSOLVER sytrd, sytrd_gpu; the reflections that make up Q stay in
+K's memory), and T's eigenvalues come from LAPACK's sterf on the CPU (all_eigenvalues). They are the eigenvalues of
+K, exactly, to the float64 rounding of K itself. For a labelled target the powers p_j = (u_j . y)^2 / n need the
+eigenvectors u_j = Q z_j of K, z_j those of T; u_j . y = z_j . (Q^T y), so Q^T y is formed once on the GPU
+(qt_vector_gpu) and the z_j come from LAPACK's stemr on the CPU (target_powers), never the n x n matrix U. For the
+K-random target p_j = lambda_j. A spectrum of N events is trusted as an estimate of the N -> infinity spectrum for
+k <= trusted_k(N) = N / 30 (Amir, 2026-12-07); the files hold all n eigenvalues.
 
-A target f (a labelled target such as thrust, or the K-random target, keys.py) has power p_k = (u_k . f)^2 / n in
-mode k and tail T(k) = sum_{j >= k} p_j; for the K-random target p_k = lambda_k exactly (averaged over its draws), so
-its tail needs no eigenvectors.
+cupy and the cuSOLVER call are inside the GPU functions, so that post_processing.py (CPU) can import this file.
 """
 
-import numpy as np
-import scipy.linalg
+import ctypes
 
-# cupy and ntk_gpu are imported inside the GPU functions, so that post_processing.py (CPU) can import this file
+import numpy as np
 
 TRUST = 1 / 30
+_LOWER = 0  # CUBLAS_FILL_MODE_LOWER: the lower triangle of K is the one sytrd reads
+CANARY = -1.2345678912345e301  # fills the guard after sytrd's workspace; the guard must be unchanged afterwards
+GUARD = 40_000_000  # doubles of guard (320 MB)
 
 
 def trusted_k(N):
@@ -23,146 +27,175 @@ def trusted_k(N):
     return int(N * TRUST)
 
 
-def spectrum_gpu(F, m, depth=4):
-    """The m largest eigenvalues of K_ij = K(x_i, x_j) / n over the n events of F, and their unit eigenvectors, on the GPU.
-
-    Inputs:
-    F: the n events, standardized, one per row: a numpy or cupy array (n, n0); copied to the GPU as float64.
-    m: the number of eigenpairs (trusted_k(n) for a sample).
-    depth: the number of hidden layers (ntk_gpu).
-
-    Output:
-    lam: a numpy array (m,), lambda_1 >= ... >= lambda_m, eigenvalues of K / n.
-    U: a numpy array (n, m), column k the unit eigenvector of lam[k] (sign arbitrary).
-
-    Method: top_eigs_gpu on the panels of K itself; K and K / n have the same eigenvectors, so the eigenvalues are
-    divided by n at the end.
-    """
-    import cupy as cp
-    from ntk_gpu import kernel_panels_gpu
-
-    K_panels = kernel_panels_gpu(cp.asarray(F, dtype=np.float64), depth)
-    lam, U = top_eigs_gpu(K_panels, m)
-    return lam / len(F), U
+# The spectrum
 
 
-def spectrum_full(F, depth=4):
+def spectrum_gpu(F, depth=4, sb2=0.1):
     """All n eigenvalues of K_ij = K(x_i, x_j) / n over the n events of F, largest first: a numpy array (n,).
 
     Inputs:
-    F: the n events, standardized, one per row: a numpy or cupy array (n, n0).
-    depth: the number of hidden layers (ntk_gpu).
+    F: the n events, standardized, one per row: a numpy or cupy array (n, n0); copied to the GPU as float64.
+    depth, sb2: the number of hidden layers and the bias variance (ntk_gpu; sb2's default is ntk_gpu.SB2).
 
-    Method: K is built on the GPU in panels (kernel_panels_gpu), assembled in full in CPU memory (8 n^2 bytes: 80 GB
-    at n = 1e5), and diagonalized by LAPACK's "evd" through scipy; the GPU holds no full diagonalization of this size.
+    Method: reduce_gpu, then all_eigenvalues, divided by n. The GPU memory (8 n^2 bytes) is freed on return.
     """
     import cupy as cp
-    from ntk_gpu import kernel_panels_gpu
 
-    K_panels = kernel_panels_gpu(cp.asarray(F, dtype=np.float64), depth)
-    n = len(F)
-    K = np.empty((n, n))
-    for K_panel in K_panels:
-        k0, b = n - len(K_panel), K_panel.shape[1]  # the panel's first column and its number of columns
-        K[k0:, k0 : k0 + b] = cp.asnumpy(K_panel)  # the stored entries, rows k0, ..., n - 1
-        K[k0 : k0 + b, k0 + b :] = K[k0 + b :, k0 : k0 + b].T  # their mirror images right of the top square
-    K /= n
-    # eigh works in K's own memory (overwrite_a) and skips the scan for NaNs; it returns increasing eigenvalues
-    lam = scipy.linalg.eigh(K, eigvals_only=True, overwrite_a=True, check_finite=False, driver="evd")
-    return lam[::-1]
+    d, e, K, _ = reduce_gpu(F, depth, sb2)
+    del K
+    cp.get_default_memory_pool().free_all_blocks()
+    return all_eigenvalues(d, e) / len(F)
 
 
-def top_eigs_gpu(K_panels, m, tol=1e-13, seed=0, max_columns=None, check_columns=512):
-    """The m largest eigenvalues of a symmetric positive semi-definite P x P matrix K and their unit eigenvectors, on the
-    GPU, by block Krylov.
+def reduce_gpu(F, depth=4, sb2=0.1):
+    """The tridiagonal form of the NTK matrix of the n events F: ntk_gpu.kernel_full_gpu, then sytrd_gpu.
 
     Inputs:
-    K_panels: K's lower triangle as panels (kernel_panels_gpu).
-    m: the number of eigenpairs.
-    tol: when to stop: once every residual |K u_k - lambda_k u_k| is at most tol lambda_1. Each lambda_k is then
-        within tol lambda_1 of an eigenvalue of K; u_k is less accurate where eigenvalues nearly touch.
-    seed: the seed of the random start vectors (another seed: the same results within tol, eigenvectors up to sign).
-    max_columns: the largest basis allowed; the method stops with an error if the residuals are still above tol there.
-        Default max(6 m, 30 b), b the block size, at most P.
-    check_columns: how many residuals are computed at once; sets memory, not results.
+    F, depth, sb2: as in spectrum_gpu.
 
     Output:
-    lam: a numpy array (m,), lambda_1 >= ... >= lambda_m, the eigenvalues of K itself.
-    U: a numpy array (P, m), column k the unit eigenvector of lam[k] (sign arbitrary).
-
-    Method: an orthonormal basis Q of the span of V, K V, K^2 V, ... (V: b random vectors) is grown b columns at a
-    time, and K is diagonalized inside that span (H = Q^T K Q, the Rayleigh-Ritz method); repeated multiplication by K
-    grows the large-eigenvalue directions fastest, so the top m eigenpairs converge once the basis is a few times m.
+    d, e: T's diagonal and off-diagonal (sytrd_gpu).
+    reflectors, tau: Q's reflectors (the n x n cupy array that held K) and their scale factors (sytrd_gpu).
     """
     import cupy as cp
-    from ntk_gpu import panels_matvec_gpu
+    from ntk_gpu import kernel_full_gpu
 
-    P = len(K_panels[0])  # panel 0 holds all the rows of K
-    b = min(256, max(16, m // 10 // 16 * 16))  # the block size: about m / 10, a multiple of 16, from 16 to 256
-    d_max = min(P, max_columns or max(6 * m, 30 * b))
-    # The basis Q, filled b columns at a time, and H = Q^T K Q on the filled part. order="F" (column after column in
-    # memory) makes the filled part Q[:, :d] one contiguous block, so products with it need no copy.
-    Q = cp.empty((P, d_max), order="F")
-    H = cp.empty((d_max, d_max))
-    V, _ = cp.linalg.qr(cp.asarray(np.random.default_rng(seed).standard_normal((P, b))))  # b orthonormal columns
-    # d: the number of basis columns filled; d_check: the basis size at which the residuals are next checked. A check
-    # multiplies K by all m vectors, as much work as m more basis columns, so checks are spaced out: at 3 m, 3.5 m, ...
-    d, d_check = 0, 3 * m
-    while True:
-        W = panels_matvec_gpu(K_panels, V)  # K times the newest block
-        Q[:, d : d + b] = V
-        H[: d + b, d : d + b] = Q[:, : d + b].T @ W  # H's new columns: Q^T K V
-        H[d : d + b, :d] = H[:d, d : d + b].T  # and its new rows, by symmetry
-        d += b
-        if d >= d_check or d + b > d_max:
-            # Rayleigh-Ritz: the eigenpairs of H (cupy's eigh gives them in increasing order); the eigenvectors s of
-            # H for the top m theta, turned into vectors of length P by u = Q s
-            theta, S = cp.linalg.eigh(H[:d, :d])
-            lam, U = theta[::-1][:m], Q[:, :d] @ S[:, ::-1][:, :m]
-            # each residual |K u_k - lam_k u_k|, check_columns at a time; the norms on the host (cupy's reductions
-            # can fail to compile with our CUDA 12.6)
-            res = np.concatenate([
-                np.linalg.norm(cp.asnumpy(panels_matvec_gpu(K_panels, U[:, c : c + check_columns])
-                                          - U[:, c : c + check_columns] * lam[c : c + check_columns]), axis=0)
-                for c in range(0, m, check_columns)])
-            if res.max() <= tol * float(lam[0]):
-                return cp.asnumpy(lam), cp.asnumpy(U)
-            d_check += m // 2
-        assert d + b <= d_max, f"no convergence with {d} basis columns (max_columns = {d_max})"
-        # The next block: K V made orthogonal to all d basis columns, then orthonormal (QR). Done twice: when much of
-        # K V already lies in the span of Q, what one pass leaves is small, and that pass's rounding errors along Q
-        # (about 1e-16 |K V|) are not small next to it. QR scales the leftover up to unit length, and the errors with
-        # it, into real overlaps with Q. The second pass removes them.
-        for _ in range(2):
-            W -= Q[:, :d] @ (Q[:, :d].T @ W)
-        V, _ = cp.linalg.qr(W)
+    K = kernel_full_gpu(cp.asarray(F, dtype=np.float64), depth, sb2)
+    d, e, tau = sytrd_gpu(K)
+    return d, e, K, tau
 
 
-def target_power(U, y, y_mean=0.0):
-    """p_k = (u_k . (y - y_mean))^2 / n, the target's power in each mode k of U: a numpy array (U.shape[1],).
+def all_eigenvalues(d, e):
+    """All n eigenvalues of the tridiagonal T with diagonal d (n,) and off-diagonal e (n - 1,), largest first: a numpy
+    array (n,), by LAPACK's dsterf (the QR iteration for eigenvalues only, through scipy). Stops if it does not converge."""
+    from scipy.linalg import lapack
 
-    Inputs:
-    U: the unit eigenvectors u_k as columns, (n, m), largest lambda_k first.
-    y: the target's values on the same n events, (n,).
-    y_mean: the target's mean over the standardization rows (keys.py), so that y - y_mean is centred.
-
-    Method: phi_k(x_i) = sqrt(n) u_ik has mean square 1 over the events, so u_k . y / sqrt(n) estimates the integral
-    of phi_k f, and p_k is its square; with all n eigenvectors, sum_k p_k = mean((y - y_mean)^2).
-    """
-    return (U.T @ (y - y_mean)) ** 2 / len(y)
+    w, info = lapack.dsterf(d, e)
+    if info != 0:
+        raise RuntimeError(f"dsterf info = {info}")
+    return w[::-1]
 
 
-def tail_from_head(p, total):
-    """T(k) = total - sum_{j < k} p_j for k = 1, ..., len(p): the tail from the head p_1, ..., p_m and the total sum.
+# The Householder reduction K = Q T Q^T (cuSOLVER sytrd, through ctypes: cupy does not wrap it)
+
+
+def _cusolver():
+    """cupy's cuSOLVER handle and the libcusolver that cupy loaded (its path from /proc/self/maps), as a ctypes
+    library with sytrd's two entry points declared."""
+    import cupy as cp
+
+    handle = cp.cuda.device.get_cusolver_handle()
+    with open("/proc/self/maps") as maps:
+        path = next(line.split()[-1] for line in maps if "libcusolver.so" in line)
+    lib = ctypes.CDLL(path)
+    P, I = ctypes.c_void_p, ctypes.c_int
+    lib.cusolverDnDsytrd_bufferSize.argtypes = [P, I, I, P, I, P, P, P, P]
+    lib.cusolverDnDsytrd.argtypes = [P, I, I, P, I, P, P, P, P, I, P]
+    return handle, lib
+
+
+def _raise_unless_ok(status, info=None):
+    """Stops on a cuSOLVER error: a non-zero return status, or a non-zero info written by the routine."""
+    import cupy as cp
+
+    cp.cuda.Device().synchronize()
+    if status != 0:
+        raise RuntimeError(f"cuSOLVER status {status}")
+    if info is not None and int(info.get()[0]) != 0:
+        raise RuntimeError(f"cuSOLVER info {int(info.get()[0])}")
+
+
+def sytrd_workspace(n):
+    """The doubles cuSOLVER's Dsytrd writes in its workspace at size n: n^2/32 + 258 n (measured on CUDA 12.6 at
+    n = 4e4 to 7e4; it asks for twice the quadratic term, 5.2 GB at n = 1e5, which does not fit beside K on one H100)."""
+    return n * n // 32 + 258 * n
+
+
+def sytrd_gpu(K):
+    """K = Q T Q^T, T tridiagonal and Q orthogonal, by Householder reflections in K's own memory (cuSOLVER Dsytrd).
 
     Inputs:
-    p: the powers p_1, ..., p_m of the top m modes (target_power, or the eigenvalues for the K-random target).
-    total: sum of all n powers: mean((y - y_mean)^2) for a labelled target, the trace mean(K(x, x)) for K-random.
+    K: the n x n float64 cupy array of kernel_full_gpu (Fortran order; only the lower triangle is read).
 
-    Method: the n modes are an orthonormal basis, so the tail is the total minus the head, and the head needs only
-    the top modes; T(m) is small next to total, so rounding costs it about 1e-16 total in absolute terms.
+    Output:
+    d (n,), e (n - 1,): T's diagonal and off-diagonal, numpy arrays.
+    tau (n - 1,): the reflectors' scale factors, a cupy array. K's lower triangle now holds the reflectors that
+        make up Q (the input of the tails' Q^T y); K itself is gone.
+
+    Method: Dsytrd asks for a workspace of n^2/16 + 258 n doubles, which at n = 1e5 does not fit beside K on one
+    H100; measured, it writes only half of that (sytrd_workspace). So it is handed 1.15 times the measured amount plus
+    1e6 doubles, followed by GUARD doubles of CANARY; the guard is checked afterwards and an error raised if any
+    changed (a cuSOLVER that writes more; the fallback is then a second GPU for the workspace, TODO.md).
+    Stops: on a cuSOLVER error or a changed guard.
     """
-    return total - np.concatenate([[0.0], np.cumsum(p)[:-1]])
+    import cupy as cp
+
+    assert K.flags.f_contiguous and K.shape[0] == K.shape[1], "K must be square and in Fortran order"
+    n = K.shape[0]
+    handle, lib = _cusolver()
+    d, e, tau, info = cp.empty(n), cp.empty(n - 1), cp.empty(n - 1), cp.zeros(1, dtype=cp.int32)
+    lwork = ctypes.c_int()
+    _raise_unless_ok(lib.cusolverDnDsytrd_bufferSize(handle, _LOWER, n, K.data.ptr, n, d.data.ptr, e.data.ptr,
+                                                     tau.data.ptr, ctypes.byref(lwork)))
+    lwork = min(lwork.value, int(1.15 * sytrd_workspace(n)) + 1_000_000)
+    buffer = cp.full(lwork + GUARD, CANARY)
+    _raise_unless_ok(lib.cusolverDnDsytrd(handle, _LOWER, n, K.data.ptr, n, d.data.ptr, e.data.ptr, tau.data.ptr,
+                                          buffer.data.ptr, lwork, info.data.ptr), info)
+    # the guard is compared on the host: a .all() over a true/false cupy array fails to compile with our CUDA 12.6
+    if not np.all(cp.asnumpy(buffer[lwork:]) == CANARY):
+        raise RuntimeError("cuSOLVER sytrd wrote past its workspace")
+    return cp.asnumpy(d), cp.asnumpy(e), tau
+
+
+
+# The target powers
+
+
+def qt_vector_gpu(reflectors, tau, y):
+    """Q^T y for one vector y: a numpy array (n,).
+
+    Inputs:
+    reflectors, tau: sytrd_gpu's (the n x n cupy array and the scale factors).
+    y: the centred labels of the n events, numpy (n,).
+
+    Method: Q = H_0 H_1 ... H_{n-2}, so Q^T y = H_{n-2} ... H_0 y, one reflection H_i = I - tau_i v_i v_i^T at a time
+    on the GPU. LAPACK stores v_i as zeros up to entry i, a 1 at entry i + 1, and entries i + 2, ..., n - 1 in column
+    i of the array below its first subdiagonal.
+    """
+    import cupy as cp
+
+    n = len(y)
+    q = cp.asarray(y, dtype=np.float64)
+    for i in range(n - 1):
+        v = reflectors[i + 2 :, i]  # v_i's entries below its unit entry
+        s = tau[i] * (q[i + 1] + v @ q[i + 2 :])  # tau_i (v_i . q), with the unit entry written out
+        q[i + 1] -= s
+        q[i + 2 :] -= s * v
+    return cp.asnumpy(q)
+
+
+def target_powers(d, e, q):
+    """p_j = (u_j . y)^2 / n for all n modes of K, largest eigenvalue first: a numpy array (n,). (T here is the
+    tridiagonal matrix; the tail T(k) of tail_sum is another T.)
+
+    Inputs:
+    d, e: T's diagonal and off-diagonal (sytrd_gpu).
+    q: Q^T y (qt_vector_gpu).
+
+    Method: u_j = Q z_j with z_j the eigenvectors of T, so u_j . y = z_j . (Q^T y). All n eigenvectors of T come from
+    LAPACK's dstemr (the MRRR algorithm, through scipy), an n x n array in host memory: 80 GB at n = 1e5. Where
+    eigenvalues are degenerate to rounding, the single p_j within the cluster are arbitrary but their sum is not.
+    Stops on a dstemr error or if it returns fewer than n eigenpairs.
+    """
+    from scipy.linalg import lapack
+
+    n = len(d)
+    e_n = np.append(e, 0.0)  # scipy's wrapper wants e of length n (the last entry is unused)
+    lwork, liwork, info = lapack.dstemr_lwork(d, e_n, 0, 0.0, 0.0, 1, n, compute_v=1)
+    m, w, Z, info = lapack.dstemr(d, e_n, 0, 0.0, 0.0, 1, n, compute_v=1, lwork=int(lwork), liwork=int(liwork))
+    if info != 0 or m != n:
+        raise RuntimeError(f"dstemr info = {info}, {m} of {n} eigenpairs")
+    return ((Z.T @ q) ** 2 / n)[::-1]  # dstemr's order is ascending
 
 
 def tail_sum(p):

@@ -91,12 +91,12 @@ def ntk_diag(X, depth=4, sw2=SW2, sb2=SB2):
     return K
 
 
-def kernel_panels_gpu(X, depth=4, panel_width=2048, rows=8192):
+def kernel_panels_gpu(X, depth=4, sb2=SB2, panel_width=2048, rows=8192):
     """The NTK matrix K[a, a'] = K(x_a, x_a') of the P events x_a = X[a], on the GPU, as the panels of its lower triangle.
 
     Inputs:
     X: the P events, standardized (keys.py), one per row: a float64 cupy array (P, n0).
-    depth: the number of hidden layers (ntk_gpu).
+    depth, sb2: the number of hidden layers and the bias variance (ntk_gpu).
     panel_width: the columns per panel.
     rows: the rows of a panel computed at once; sets memory, not results.
 
@@ -105,7 +105,7 @@ def kernel_panels_gpu(X, depth=4, panel_width=2048, rows=8192):
         one narrower. A panel's top square is stored in full (its upper half mirrors the lower).
 
     Method: K is symmetric, so its lower triangle holds all of it in half the memory (K in full is 8 P^2 bytes, 80 GB
-    at P = 1e5, one whole H100). The Cholesky factorization and the products K V (panels_matvec_gpu) work from panels.
+    at P = 1e5, one whole H100). The Cholesky factorization (krr_gpu) works from panels.
     """
     P = len(X)
     K_panels = []
@@ -116,28 +116,32 @@ def kernel_panels_gpu(X, depth=4, panel_width=2048, rows=8192):
             # row i of this block is event r + i and column c is event k0 + c: the same event when c = i + (r - k0),
             # which ntk_gpu's offset marks (angle exactly 0); None for blocks below the diagonal
             offset = r - k0 if r - k0 < b else None
-            K_panel[r - k0 : r - k0 + rows] = ntk_gpu(X[r : r + rows], X[k0 : k0 + b], depth, offset=offset)
+            K_panel[r - k0 : r - k0 + rows] = ntk_gpu(X[r : r + rows], X[k0 : k0 + b], depth, sb2=sb2, offset=offset)
         K_panels.append(K_panel)
     return K_panels
 
 
-def panels_matvec_gpu(K_panels, V):
-    """The product K V from K's panels (kernel_panels_gpu), on the GPU: a float64 cupy array (P, s).
+def kernel_full_gpu(X, depth=4, sb2=SB2, panel_width=2048, rows=8192):
+    """The NTK matrix K[a, a'] = K(x_a, x_a') of the n events X, as one n x n float64 cupy array in Fortran order.
 
     Inputs:
-    K_panels: the panels of a symmetric P x P matrix K.
-    V: s vectors of length P, as columns: a float64 cupy array (P, s).
+    X: the n events, standardized, one per row: a float64 cupy array (n, n0).
+    depth, sb2: the number of hidden layers and the bias variance (ntk_gpu).
+    panel_width, rows: the block of K computed per ntk_gpu call, as in kernel_panels_gpu; memory and speed, not results.
 
-    Method: each panel adds two products to K V: the entries it stores times V's rows of its columns, and their mirror
-    images in K's upper triangle, which no panel stores: the panel's part below its top square, transposed.
+    Output:
+    K: (n, n), 8 n^2 bytes (80 GB at n = 1e5); the lower triangle holds K, and above the diagonal only each
+        panel's top square is filled (the rest is whatever the memory held). sytrd reads the lower triangle only.
+
+    Method: the same ntk_gpu calls, block by block, as kernel_panels_gpu, so the entries are bit for bit the panels'.
     """
-    P = len(V)
-    KV = cp.zeros_like(V)
-    for K_panel in K_panels:
-        k0 = P - len(K_panel)  # the panel's first column (and row): it holds the rows k0, ..., P - 1
-        b = K_panel.shape[1]  # its columns: K's columns k0, ..., k0 + b - 1
-        KV[k0:] += K_panel @ V[k0 : k0 + b]  # the stored entries K[i, j], i >= k0, j in the panel's columns
-        # K[i, j] for i in the panel's columns and j > k0 + b - 1 (right of the top square, in the upper triangle)
-        # equals K[j, i], the panel's part below its top square: that part transposed, times V's rows k0 + b, ...
-        KV[k0 : k0 + b] += K_panel[b:].T @ V[k0 + b :]
-    return KV
+    n = len(X)
+    K = cp.empty((n, n), order="F")
+    for k0 in range(0, n, panel_width):
+        b = min(panel_width, n - k0)  # this panel's columns: events k0, ..., k0 + b - 1
+        for r in range(k0, n, rows):
+            # the block's row i is event r + i and its column c is event k0 + c: the same event when c = i + (r - k0),
+            # which ntk_gpu's offset marks (angle exactly 0); None for blocks below the panel's top square
+            offset = r - k0 if r - k0 < b else None
+            K[r : r + rows, k0 : k0 + b] = ntk_gpu(X[r : r + rows], X[k0 : k0 + b], depth, sb2=sb2, offset=offset)
+    return K

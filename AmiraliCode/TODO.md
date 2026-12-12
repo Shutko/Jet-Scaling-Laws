@@ -31,3 +31,7 @@ may come up for later. so we'll put them cleanly into one list." Three sections;
    'remove that data point. If happens again in same spectrum do it again' and see what happens in live time."
 2. **Noise thresholds in units of EPS** (Amir, 2026-12-09): check that every threshold is written with EPS:
    standardizer's 1e-12, window's 1e-9 in the post-processing, the rho floor (done).
+3. **sytrd's workspace on a second GPU** (2026-12-12): `sytrd_gpu` hands cuSOLVER a workspace of 1.15 times what it
+   was measured to write (half of what it asks for), followed by a guard that is checked after the call. If the guard
+   ever changes (a cuSOLVER that writes more), the run stops; then add the variant that keeps the full workspace on a
+   second H100 read over NVLink (`work_device`; ten tested lines, 2.5 times slower) and a 2-GPU job.
