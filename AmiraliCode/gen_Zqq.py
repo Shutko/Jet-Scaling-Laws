@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import numpy as np
 import pythia8mc
 
@@ -124,25 +122,3 @@ def save(path, finals, snaps, version, seed, **kwargs):
     data["settings"] = np.array(settings(seed, **kwargs))
     data["pythia_version"] = np.array(version)
     np.savez_compressed(path, **data)
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-n", "--n-events", type=int, default=100_000)
-    parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--ecm", type=float, default=91.188)
-    parser.add_argument("--alpha-s", type=float, default=0.1365)
-    parser.add_argument("--alpha-s-order", type=int, default=1)
-    parser.add_argument("--pT-min", type=float, default=0.5)
-    parser.add_argument("--out")
-    a = parser.parse_args()
-    kwargs = dict(ecm=a.ecm, alpha_s=a.alpha_s, alpha_s_order=a.alpha_s_order, pT_min=a.pT_min)
-    running = "run" if a.alpha_s_order else "fixed"
-    name = f"Zqq_E{a.ecm}_as{a.alpha_s}_{running}_n{a.n_events}_seed{a.seed}.npz"
-    out = Path(a.out) if a.out else Path(__file__).parent.parent / "data" / "events" / name
-    out.parent.mkdir(parents=True, exist_ok=True)
-    finals, snaps, version = generate(a.n_events, a.seed, **kwargs)
-    save(out, finals, snaps, version, a.seed, **kwargs)
-    print(out)

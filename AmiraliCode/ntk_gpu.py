@@ -1,8 +1,8 @@
-"""The NTK (neural tangent kernel) of a ReLU network on the GPU: the matrix of pairs of events, in panels, and products with it.
+"""The NTK (neural tangent kernel) of a ReLU network on the GPU: the matrix of pairs of events, in panels or in full.
 
 K(x, x') is the NTK of a fully connected ReLU network with `depth` hidden layers, weight variance SW2 and bias
-variance SB2, on standardized events x, x' (keys.py) with n0 features. With Sigma(x, x') the covariance of the
-pre-activations of a layer, the recursion over the layers is
+variance SB2, on standardized (and, if the key says, normalized) events x, x' (keys.py) with n0 features. With
+Sigma(x, x') the covariance of the pre-activations of a layer, the recursion over the layers is
     start:      Sigma(x, x') = SW2 x.x' / n0 + SB2,                 K = Sigma
     each layer: Sigma(x, x') = SW2 relu_relu(Sigma) + SB2,          K = K SW2 step_step(Sigma) + Sigma
 where, with cos theta = Sigma(x, x') / sqrt(Sigma(x, x) Sigma(x', x')), the two Gaussian averages of a ReLU layer are
@@ -55,8 +55,8 @@ def ntk_gpu(X1, X2, depth=4, sw2=SW2, sb2=SB2, offset=None):
     X2: the n' events x', the same way: (n', n0).
     depth: the number of hidden layers.
     sw2, sb2: the variances of the weights and biases (SW2, SB2).
-    offset: when X1 is a block of X2's rows, X1[a] = X2[a + offset]: the pairs of an event with itself get theta = 0
-        exactly. None: no event is in both.
+    offset: when X1 and X2 are overlapping row blocks of one array, with X1[a] = X2[a + offset] wherever both exist:
+        the pairs (a, a + offset), an event with itself, get theta = 0 exactly. None: no event is in both.
 
     Method: each layer of the recursion (module docstring) is one call of the GPU kernel _NTK_LAYER.
     """

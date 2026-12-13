@@ -9,9 +9,6 @@ V = 3 is passed to EFP_3vertex_features_generation.py (next to this file): its c
 file's, bit for bit (minus the dropped ones when dropping is asked for). V = 2 and V >= 4 use the general code
 here: graphs lists the graphs by brute force over vertex relabellings, efps_general computes each EFP
 as a tensor contraction, with the sum over one vertex (the "star") shared between graphs.
-
-Run:  python EFP_Vvertex_features_generation.py --events <files> --M <M> --V 4 --D 6 [--drop-noncolourable]
-Writes data/features/efpV<V>D<D>/<name>_M<M>.npy: rows = events, columns = graphs(V, D, ...).
 """
 
 import functools
@@ -282,7 +279,7 @@ def efps_general(events, V, D, drop_noncolourable=False):
     drop_noncolourable: graphs.
 
     Method: each EFP is efp_from_star, with the star tensor shared by the graphs whose star has the same leg
-    multiplicities (checked against efp_one in the tests).
+    multiplicities; it equals efp_one, the direct formula.
     """
     z, theta = measure(events)
     powers = {m: theta**m for m in range(1, D + 1)}
@@ -327,7 +324,7 @@ def three_vertex_module():
     return module
 
 
-# %% Events in slices and in files
+# %% Events in slices
 
 
 def efps_chunked(events, V, D, drop_noncolourable=False):
@@ -342,65 +339,3 @@ def efps_chunked(events, V, D, drop_noncolourable=False):
     return np.concatenate(
         [efps(events[i : i + rows], V, D, drop_noncolourable) for i in range(0, n, rows)]
     )
-
-
-def efps_shower(final_p, final_M, V, D):
-    """EFPs of ends of showers with different numbers of particles, every graph kept (a shower is unbounded
-    in M): an array (n, len(graphs(V, D))), row e = event e.
-
-    Inputs:
-    final_p: (n, M_max, 4), each event padded with zero rows up to M_max.
-    final_M: (n,), each event's true number of particles.
-    V, D: as in efps.
-
-    Method: the events are grouped by M and the padding is cut before the measure (a zero row has E = 0, so
-    its theta is 0/0 = NaN, and NaN poisons every sum).
-    """
-    out = np.empty((len(final_M), len(graphs(V, D))))
-    for M in np.unique(final_M):
-        rows = np.where(final_M == M)[0]
-        out[rows] = efps_chunked(final_p[rows, :M], V, D)
-    return out
-
-
-def efps_files(paths, M, V, D, drop_noncolourable=False):
-    """The EFPs of the events in files from gen_Zqq.py, stacked in the order of the paths: an array (total
-    number of events, number of columns of efps or efps_shower).
-
-    Inputs:
-    paths: the event files.
-    M: the snapshot's multiplicity (array snap<M-2>_p), or None for the end of the shower (which keeps every graph).
-    V, D: as in efps.
-    drop_noncolourable: efps (snapshots only).
-    """
-    blocks = []
-    for path in paths:
-        data = np.load(path)
-        if M is None:
-            blocks.append(efps_shower(data["final_p"], data["final_M"], V, D))
-        else:
-            blocks.append(efps_chunked(data[f"snap{M - 2}_p"], V, D, drop_noncolourable))
-    return np.concatenate(blocks)
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--events", nargs="+", required=True)
-    parser.add_argument("--M", type=int)
-    parser.add_argument("--shower", action="store_true")
-    parser.add_argument("--V", type=int, default=3)
-    parser.add_argument("--D", type=int, default=20)
-    parser.add_argument("--drop-noncolourable", action="store_true")
-    parser.add_argument("--name")
-    parser.add_argument("--out-dir", default=Path(__file__).parent.parent / "data" / "features")
-    a = parser.parse_args()
-    assert (a.M is None) == a.shower, "give exactly one of --M and --shower"
-    assert a.name or len(a.events) == 1, "give --name for several event files"
-    X = efps_files(a.events, a.M, a.V, a.D, a.drop_noncolourable)
-    name = (a.name or Path(a.events[0]).stem) + ("_shower" if a.shower else f"_M{a.M}")
-    out = Path(a.out_dir) / f"efpV{a.V}D{a.D}" / f"{name}.npy"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    np.save(out, X)
-    print(out, X.shape)

@@ -24,6 +24,7 @@ Standardized means: each feature column shifted by its mean and scaled by its st
 standardization rows; a target is centred by its mean over the same rows.
 """
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -66,10 +67,11 @@ def paths(key):
     events: seed<k>.npz, the Pythia events.
     features: seed<k>.npy, the EFPs of the M-particle snapshot of seed file k, one row per event.
     targets: seed<k>.npy, the labelled target of the same rows.
-    spectra: <kernel_name>/L<depth>_N<n>_s<s>.npy, all n eigenvalues of K / n of sample s of size n, largest first.
-    tails: <kernel_name>/<target>/L<depth>_N<n>_s<s>.npy, the target's tail T(1), ..., T(n); K-random/ for the
-        K-random target.
-    krr: <kernel_name>/<target>/L<depth>_P<p_max>_NT<n_test>_gpu.npz, the losses of a set of KRR draws.
+    spectra (ends in <kernel_name>): L<depth>_N<n>_s<s>.npy, all n eigenvalues of K / n of the matrix of n events
+        (sample s, n = N, or its half, n = N/2), largest first.
+    tails (ends in <kernel_name>): <target>/L<depth>_N<n>_s<s>.npy, the target's tail T(1), ..., T(n); K-random/ for
+        the K-random target.
+    krr (ends in <kernel_name>/<target>): L<depth>_P<p_max>_NT<n_test>_gpu.npz, the losses of a set of KRR draws.
     """
     ev, M, f, t = event_name(key), f"M{key['M']}", key["features"], key["target"]
     kern = kernel_name(key)
@@ -123,6 +125,16 @@ def draw_slices(p_max, k):
     assert 0 <= k < dict(KRR_DRAWS)[p_max], k
     start = layout()["draws_start"] + before + k * (p_max + KRR_N_TEST)
     return slice(start, start + p_max), slice(start + p_max, start + p_max + KRR_N_TEST)
+
+
+def save_atomic(save, path, *args, **kwargs):
+    """save(path, *args, **kwargs) all or nothing: the file is written under the name <stem>.part<suffix> and renamed
+    to path at the end, so a job killed while writing leaves no half-written file under the final name (a rename is
+    one operation). save: np.save, np.savez, gen_Zqq.save, ...; numpy keeps a name that ends in its own suffix."""
+    path = Path(path)
+    part = path.with_name(f"{path.stem}.part{path.suffix}")
+    save(part, *args, **kwargs)
+    os.replace(part, path)
 
 
 def seed_files(folder, suffix):

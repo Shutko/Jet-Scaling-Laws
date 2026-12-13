@@ -1,5 +1,4 @@
 import itertools
-from pathlib import Path
 
 import numpy as np
 
@@ -63,52 +62,3 @@ def efps_chunked(events, D):
     n, M = events.shape[:2]
     rows = max(1, CHUNK_BYTES // (8 * M * M * (D + 4)))
     return np.concatenate([efps(events[i : i + rows], D) for i in range(0, n, rows)])
-
-
-def efps_shower(final_p, final_M, D):
-    """final_p: (n, M_max, 4), each event's end of shower padded with zero rows up to M_max;
-    final_M: (n,), each event's true number of particles.
-    Returns (n, len(graphs(D))), row e = event e.
-
-    Events are grouped by their number of particles M and cut to final_p[rows, :M], which drops
-    the padding: a zero row has E = 0, so its theta is 0/0 = NaN, and NaN poisons every sum.
-    """
-    out = np.empty((len(final_M), len(graphs(D))))
-    for M in np.unique(final_M):
-        rows = np.where(final_M == M)[0]
-        out[rows] = efps_chunked(final_p[rows, :M], D)
-    return out
-
-
-def efps_files(paths, M, D):
-    """paths: event files from gen_Zqq.py; M: the snapshot's multiplicity, or None for the end of
-    the shower. Returns the features of every file, stacked in the order of paths."""
-    blocks = []
-    for path in paths:
-        data = np.load(path)
-        if M is None:
-            blocks.append(efps_shower(data["final_p"], data["final_M"], D))
-        else:
-            blocks.append(efps_chunked(data[f"snap{M - 2}_p"], D))
-    return np.concatenate(blocks)
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--events", nargs="+", required=True)
-    parser.add_argument("--M", type=int)
-    parser.add_argument("--shower", action="store_true")
-    parser.add_argument("--D", type=int, default=20)
-    parser.add_argument("--name")
-    parser.add_argument("--out-dir", default=Path(__file__).parent.parent / "data" / "features")
-    a = parser.parse_args()
-    assert (a.M is None) == a.shower, "give exactly one of --M and --shower"
-    assert a.name or len(a.events) == 1, "give --name for several event files"
-    X = efps_files(a.events, a.M, a.D)
-    name = (a.name or Path(a.events[0]).stem) + ("_shower" if a.shower else f"_M{a.M}")
-    out = Path(a.out_dir) / f"efpV3D{a.D}" / f"{name}.npy"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    np.save(out, X)
-    print(out, X.shape)

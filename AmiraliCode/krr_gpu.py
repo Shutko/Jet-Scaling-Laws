@@ -12,8 +12,9 @@ of the first P' training events' vectors. The loss L(P') is the mean of e^2 over
 them is the standard error of that mean. (L names both the Cholesky factor and the loss; the context says which.)
 
 rho_a = L_aa^2 / K(x_a, x_a) is how much training event a adds to the events before it: sin^2 of the angle between
-its kernel feature vector and their span, 1 for a new direction, 0 for a repeat. The labels are read standardized
-and centred (keys.py). ETC/LEGACY_krr_cpu.py holds the same computation in numpy and scipy, on a full matrix.
+its kernel feature vector and their span, 1 for a new direction, 0 for a repeat. The features are read standardized
+(keys.standardized_rows); the labels are only centred, not scaled, so L(P') is in units of the target squared.
+ETC/LEGACY_krr_cpu.py holds the same computation in numpy and scipy, on a full matrix.
 """
 
 import cupy as cp

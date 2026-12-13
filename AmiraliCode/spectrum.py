@@ -2,14 +2,17 @@
 
 Route: K is built in full on the GPU (ntk_gpu.kernel_full_gpu, 8 n^2 bytes: 80 GB at n = 1e5), reduced in place to a
 tridiagonal T = Q^T K Q by Householder reflections (cuSOLVER sytrd, sytrd_gpu; the reflections that make up Q stay in
-K's memory), and T's eigenvalues come from LAPACK's sterf on the CPU (all_eigenvalues). They are the eigenvalues of
-K, exactly, to the float64 rounding of K itself. For a labelled target the powers p_j = (u_j . y)^2 / n need the
-eigenvectors u_j = Q z_j of K, z_j those of T; u_j . y = z_j . (Q^T y), so Q^T y is formed once on the GPU
-(qt_vector_gpu) and the z_j come from LAPACK's stemr on the CPU (target_powers), never the n x n matrix U. For the
-K-random target p_j = lambda_j. A spectrum of N events is trusted as an estimate of the N -> infinity spectrum for
-k <= trusted_k(N) = N / 30 (Amir, 2026-12-07); the files hold all n eigenvalues.
+K's memory), and T's eigenvalues come from LAPACK's sterf on the CPU (all_eigenvalues). The route is backward
+stable: each eigenvalue is exact for a matrix within about n EPS ||K|| of K, so it carries an absolute error of order
+n EPS lambda_1 (1e-11 lambda_1 at n = 1e5, a bound; the measured error is far smaller), far below the sampling
+uncertainties of the trusted modes k <= N/30, and the reason the far tail is not trusted. For a labelled target the
+powers p_j = (u_j . y)^2 / n need the eigenvectors u_j = Q z_j of K, z_j those of T; u_j . y = z_j . (Q^T y), so Q^T y
+is formed once on the GPU (qt_vector_gpu) and the z_j come from LAPACK's stemr on the CPU (target_powers), never the
+n x n matrix U. For the K-random target p_j = lambda_j. A spectrum of N events is trusted as an estimate of the
+N -> infinity spectrum for k <= trusted_k(N) = N / 30; the files hold all n eigenvalues.
 
-cupy and the cuSOLVER call are inside the GPU functions, so that post_processing.py (CPU) can import this file.
+cupy and the cuSOLVER call are inside the GPU functions, so that CPU code (plots/ntk_r_krr.py, for trusted_k) can
+import this file.
 """
 
 import ctypes
@@ -23,7 +26,7 @@ GUARD = 40_000_000  # doubles of guard (320 MB)
 
 
 def trusted_k(N):
-    """The number of modes a spectrum of N events is trusted for: int(N / 30) (Amir, 2026-12-07)."""
+    """The number of modes a spectrum of N events is trusted for: int(N / 30)."""
     return int(N * TRUST)
 
 
@@ -105,15 +108,12 @@ def _raise_unless_ok(status, info=None):
         raise RuntimeError(f"cuSOLVER info {int(info.get()[0])}")
 
 
-SYTRD_FLOOR = 22_000_000  # doubles (176 MB): more than the 1.7e7 Dsytrd writes at any n below 2e4 (measured)
+SYTRD_FLOOR = 22_000_000  # doubles (176 MB): the least workspace handed to Dsytrd (measured; the guard after the call checks it)
 
 
 def sytrd_workspace(n):
-    """The doubles cuSOLVER's Dsytrd writes in its workspace at size n: n^2/32 + 258 n (measured on CUDA 12.6 at
-    n = 2e4 to 7e4; it asks for twice the quadratic term, 5.2 GB at n = 1e5, which does not fit beside K on one H100).
-    Below n = 2e4 it writes about 1.7e7 doubles whatever n (measured at n = 5e3 to 1.5e4), and below n = 5e3 it
-    writes all it asks for (about n^2): sytrd_gpu never hands it less than SYTRD_FLOOR or less than it asks for at
-    those sizes."""
+    """The doubles cuSOLVER's Dsytrd writes in its workspace at size n, n^2/32 + 258 n: about half of what it asks
+    for (measured; the guard after the call in sytrd_gpu checks it)."""
     return n * n // 32 + 258 * n
 
 
@@ -128,12 +128,11 @@ def sytrd_gpu(K):
     tau (n - 1,): the reflectors' scale factors, a cupy array. K's lower triangle now holds the reflectors that
         make up Q (the input of the tails' Q^T y); K itself is gone.
 
-    Method: Dsytrd asks for a workspace of n^2/16 + 258 n doubles, which at n = 1e5 does not fit beside K on one
-    H100; measured, it writes only half of that at large n (sytrd_workspace). So it is handed 1.15 times the measured
-    amount plus 1e6 doubles (at least SYTRD_FLOOR, and never more than it asks for), followed by GUARD doubles of
-    CANARY; the guard is checked afterwards and an error raised if any changed (a cuSOLVER that writes more; the
-    fallback is then a second GPU for the workspace, TODO.md). Dsytrd ignores a smaller lwork and writes what it
-    needs, so the guard is the only protection.
+    Method: Dsytrd asks for about twice the workspace it writes (sytrd_workspace), which at n = 1e5 does not fit
+    beside K on one H100, so it is handed 1.15 times sytrd_workspace(n) plus 1e6 doubles (at least SYTRD_FLOOR, and
+    never more than it asks for), followed by GUARD doubles of CANARY. Dsytrd ignores a smaller lwork and writes what
+    it needs, so the guard, checked after the call, is the only protection (a cuSOLVER that writes more stops the run;
+    the fallback is then a second GPU for the workspace, TODO.md).
     Stops: on a cuSOLVER error or a changed guard.
     """
     import cupy as cp

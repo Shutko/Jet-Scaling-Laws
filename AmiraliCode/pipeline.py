@@ -1,8 +1,9 @@
 """Everything for one event type, from its key (keys.py): events, features, targets, NTK spectra, tails, KRR draws.
 
-run_all(key) runs the steps in order; each step writes files into paths(key) and skips a file that exists, so a step
-can be run again, or alone (steps=("spectra",)). The GPU modules (spectrum.py, krr_gpu.py) and Pythia are imported
-inside the steps that need them, so that a CPU job imports neither cupy nor pythia8mc.
+run_all(key) runs the steps in order; each data step writes files into paths(key) and skips a file that exists (the
+plots step rewrites its figures in plots/NTK-r-KRR), so a step can be run again, or alone (steps=("spectra",)). The
+GPU modules (spectrum.py, krr_gpu.py) and Pythia are imported inside the steps that need them, so that a CPU job never
+imports cupy and a GPU job never imports pythia8mc.
 
 Command line (jobs/*.sbatch): python pipeline.py --steps spectra --process Zqq --ecm 91.188 --alpha-s 0.1365
 --alpha-s-running --massive --M 3 --features efpV3D20 --target thrust --depth 4 --normalize none --sb2 0.1 [--workers 64]
@@ -17,8 +18,12 @@ from itertools import repeat
 import numpy as np
 
 from keys import (EVENTS_PER_SEED, KRR_DRAWS, KRR_N_TEST, KRR_TARGETS, NTK_SAMPLES, NTK_SIZES, STEPS, draw_slices,
-                  key_from_args, key_of, layout, paths, sample_slices, seed_files, standardization, standardized_rows)
+                  key_from_args, key_of, layout, paths, sample_slices, save_atomic, seed_files, standardization,
+                  standardized_rows)
 from targets import TARGETS
+
+if not __debug__:  # the numerical guards of the steps are asserts, which python -O would skip
+    raise SystemExit("pipeline.py refuses to run under python -O: its checks are asserts")
 
 
 def run_all(key, steps=STEPS, workers=1, part=(0, 1)):
@@ -60,9 +65,16 @@ def make_events(key, n_rows, workers=1):
     key: the event type; process, ecm, alpha_s, alpha_s_running and massless set the Pythia run (gen_Zqq.py).
     n_rows: the rows the row table needs (layout()["end"]).
     workers: seed files generated at once, one process each; the last batch may overshoot.
+
+    Method: the gaps a killed job left in the seed numbers are filled first, then new seeds follow the last one.
     """
     folder = paths(key)["events"]
     folder.mkdir(parents=True, exist_ok=True)
+    present = {int(p.stem[4:]) for p in folder.glob("seed*.npz")}
+    missing = [s for s in range(1, max(present, default=0) + 1) if s not in present]  # the gaps a killed job left
+    if missing:
+        with ProcessPoolExecutor(workers) as pool:
+            list(pool.map(generate_seed, repeat(key), missing))
     files = seed_files(folder, "npz")
     while events_at_M(files, key["M"]) < n_rows:
         batch = range(len(files) + 1, len(files) + 1 + workers)
@@ -85,7 +97,7 @@ def generate_seed(key, seed):
         settings = dict(ecm=key["ecm"], alpha_s=key["alpha_s"], alpha_s_order=int(key["alpha_s_running"]),
                         massless=key["massless"])
         finals, snaps, version = gen_Zqq.generate(EVENTS_PER_SEED, seed, **settings)
-        gen_Zqq.save(path, finals, snaps, version, seed, **settings)
+        save_atomic(gen_Zqq.save, path, finals, snaps, version, seed, **settings)
         print(path)
     return path
 
@@ -112,14 +124,14 @@ def make_features(key, workers=1, part=(0, 1)):
 def features_of_seed(key, event_file):
     """The features of one seed file's M-particle snapshot (EFP_Vvertex_features_generation.efps_chunked), saved. With
     massless quarks the EFPs of graphs that cannot be M-coloured vanish identically and are dropped (drop_noncolourable);
-    with masses they are kept (Amir, 2026-12-11)."""
+    with masses they are kept."""
     from EFP_Vvertex_features_generation import efps_chunked
 
     out = paths(key)["features"] / f"{event_file.stem}.npy"
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
         V, D = feature_set(key["features"])
-        np.save(out, efps_chunked(np.load(event_file)[f"snap{key['M'] - 2}_p"], V, D, drop_noncolourable=key["massless"]))
+        save_atomic(np.save, out, efps_chunked(np.load(event_file)[f"snap{key['M'] - 2}_p"], V, D, drop_noncolourable=key["massless"]))
         print(out)
 
 
@@ -136,7 +148,7 @@ def target_of_seed(key, event_file):
     out = paths(key)["targets"] / f"{event_file.stem}.npy"
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
-        np.save(out, TARGETS[key["target"]](np.load(event_file)[f"snap{key['M'] - 2}_p"]))
+        save_atomic(np.save, out, TARGETS[key["target"]](np.load(event_file)[f"snap{key['M'] - 2}_p"]))
         print(out)
 
 
@@ -153,9 +165,9 @@ def save_spectra(key, N, s):
     """The spectrum and both targets' tails of NTK sample s of size N and of its half, one dense eigensolve each.
 
     Output: for the sample (n = N) and its half (n = N/2), L<depth>_N<n>_s<s>.npy (sample_name) in
-    paths(key)["spectra"], all n eigenvalues of K / n largest first (spectrum.spectrum_gpu), and in
-    paths(key)["tails"] / <target> for the labelled target and K-random, T(1), ..., T(n) (spectrum.tail_sum). A pair
-    whose spectrum file exists is skipped.
+    paths(key)["spectra"], all n eigenvalues of K / n largest first (spectrum.all_eigenvalues), and in
+    paths(key)["tails"] / <target> for the labelled target and K-random, T(1), ..., T(n) (spectrum.tail_sum). A matrix
+    (the sample or its half) whose spectrum file and both tail files exist is skipped.
 
     Method: one reduction per matrix (spectrum.reduce_gpu); the eigenvalues from it (all_eigenvalues); the labelled
     target's powers from Q^T y (qt_vector_gpu, then the reflectors are freed) and T's eigenvectors (target_powers);
@@ -172,8 +184,9 @@ def save_spectra(key, N, s):
     for rows in sample_slices(N, s):
         n = rows.stop - rows.start
         name = sample_name(key, n, s)
-        if (p["spectra"] / name).exists():
-            print(p["spectra"] / name, "exists, skipped")
+        outputs = [p["spectra"] / name] + [p["tails"] / t / name for t in (key["target"], "K-random")]
+        if all(f.exists() for f in outputs):  # the spectrum and both tails
+            print(p["spectra"] / name, "and its tails exist, skipped")
             continue
         X, y = standardized_rows(key, rows, mean, sd, y_mean)  # y is centred already
         t = time.perf_counter()
@@ -181,17 +194,18 @@ def save_spectra(key, N, s):
         d, e, K, tau = reduce_gpu(X, key["depth"], key["sb2"])
         del X
         lam = all_eigenvalues(d, e) / n
-        assert abs(lam.sum() - trace) <= 1e3 * n * EPS * trace, "the eigenvalues do not sum to the trace"
+        assert abs(lam.sum() - trace) <= 10 * n * EPS * trace, "the eigenvalues do not sum to the trace"
         q = qt_vector_gpu(K, tau, y)
         del K, tau
         cp.get_default_memory_pool().free_all_blocks()
-        assert abs(np.linalg.norm(q) - np.linalg.norm(y)) <= 1e3 * n * EPS * np.linalg.norm(y), "Q^T y changed the norm of y"
+        assert abs(np.linalg.norm(q) - np.linalg.norm(y)) <= 10 * n * EPS * np.linalg.norm(y), "Q^T y changed the norm of y"
         tails = {key["target"]: tail_sum(target_powers(d, e, q)), "K-random": tail_sum(lam)}
+        assert abs(tails[key["target"]][0] - y @ y / n) <= 10 * n * EPS * (y @ y / n), "the powers do not sum to |y|^2 / n"
         for target, T in tails.items():
             (p["tails"] / target).mkdir(parents=True, exist_ok=True)
-            np.save(p["tails"] / target / name, T)
+            save_atomic(np.save, p["tails"] / target / name, T)
         p["spectra"].mkdir(parents=True, exist_ok=True)
-        np.save(p["spectra"] / name, lam)
+        save_atomic(np.save, p["spectra"] / name, lam)
         print(p["spectra"] / name, f"and the tails, {time.perf_counter() - t:.0f} s")
 
 
@@ -237,6 +251,8 @@ def save_krr_draws(key, p_max, n_draws):
 
     out = paths(key)["krr"] / f"L{key['depth']}_P{p_max}_NT{KRR_N_TEST}_gpu.npz"
     if out.exists():
+        with np.load(out) as f:  # the file's draw count must be the one KRR_DRAWS asks for
+            assert int(f["n_draws"]) == n_draws, f"{out} holds {int(f['n_draws'])} draws; KRR_DRAWS asks for {n_draws}"
         print(out, "exists, skipped")
         return
     assert n_draws > 0, n_draws
@@ -250,7 +266,7 @@ def save_krr_draws(key, p_max, n_draws):
         for target in L:
             L[target].append(res["L_" + target])
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(out, P_array=res["P_array"], seconds=np.array(seconds), p_max=p_max, n_test=KRR_N_TEST, n_draws=n_draws,
+    save_atomic(np.savez, out, P_array=res["P_array"], seconds=np.array(seconds), p_max=p_max, n_test=KRR_N_TEST, n_draws=n_draws,
              depth=key["depth"], sb2=key["sb2"], normalize=key["normalize"],
              **{"L_" + t: np.array(v) for t, v in L.items()})
     print(out, f"{n_draws} draws, {sum(seconds) / 60:.1f} min in krr_gpu")
