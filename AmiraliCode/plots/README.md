@@ -1,1 +1,5 @@
-The plotting code (ntk_r_krr.py, style.py) and the saved figures (NTK-r-KRR/, written by save_all).
+The plotting code (ntk_r_krr.py, ntk_vs_gaussians.py, style.py) and the saved figures:
+
+- `pdf/` and `png/`: the same folder tree twice, one with the PDFs and one with the PNGs. `NTK-r-KRR/<event name>/<key folder>/` (written by ntk_r_krr.save_all) holds, per event name and key, the NTK spectrum and a(k), the r plot and r(k) per target, the KRR learning curve and gamma(P'), the local exponents of the three laws on one axis, the two uncertainties of each, and the exponent tables as figures.
+- `by-plot-type/`: the PNGs again, one folder per plot type (ntk-spectrum, ntk-departure-4-panels, r-plot-thrust, ...; PLOT_TYPES in ntk_r_krr.py), each file named `<event name>__<key folder>.png`, so that one figure can be compared across keys.
+- Named folders, one per narrative, with the figures made for it (.pdf and .png side by side), which need not be in the folders above: `GaussianAndCov/<event name>/<key folder>/` (ntk_vs_gaussians.save), the event spectrum and its local exponent against the Gaussians', and the covariance spectrum.

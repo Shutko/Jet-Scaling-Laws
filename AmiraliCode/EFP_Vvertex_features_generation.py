@@ -8,7 +8,8 @@ of multiplicity m contributes theta_ij^m: the measure of EFP_3vertex_features_ge
 V = 3 is passed to EFP_3vertex_features_generation.py (next to this file): its columns are that
 file's, bit for bit (minus the dropped ones when dropping is asked for). V = 2 and V >= 4 use the general code
 here: graphs lists the graphs by brute force over vertex relabellings, efps_general computes each EFP
-as a tensor contraction, with the sum over one vertex (the "star") shared between graphs.
+by vertex elimination (efp_eliminate): the particles at one vertex summed out at a time, each sum a batched matrix
+product.
 """
 
 import functools
@@ -217,55 +218,110 @@ def efp_one(z, theta, graph):
     return np.einsum(",".join(subscripts) + "->n", *operands)
 
 
-def star(graph):
-    """The vertex of a graph (v, mults) with the most neighbours (the centre), its neighbours (the legs) and
-    the multiplicities of the edges to them: centre (int), legs (list of vertices), leg_mults (tuple,
-    nondecreasing)."""
-    v, mults = graph
-    mult = {}
-    for (a, b), m in zip(pairs(v), mults):
-        if m:
-            mult[a, b] = mult[b, a] = m
-    neighbours = {a: [b for b in range(v) if (a, b) in mult] for a in range(v)}
-    centre = max(range(v), key=lambda a: (len(neighbours[a]), -a))
-    legs = sorted(neighbours[centre], key=lambda b: (mult[centre, b], b))
-    return centre, legs, tuple(mult[centre, b] for b in legs)
-
-
-def star_tensor(z, powers, leg_mults):
-    """S[j_1..j_k] = sum_i z_i prod_a theta_{i j_a}^{m_a}, the sum over the centre of a star with legs of
-    multiplicities m_1..m_k: an array (n, M, ..., M) with k particle indices.
+def elimination_order(v, edges):
+    """The vertices of a graph in the order they are summed out: at each step the vertex with the fewest neighbours
+    among the vertices left (a greedy minimum-degree order); summing a vertex out joins its neighbours to each other,
+    since the factor it leaves holds all of them.
 
     Inputs:
-    z: measure(events).
-    powers: {m: theta^m}, arrays (n, M, M).
-    leg_mults: (m_1, ..., m_k).
+    v: number of vertices.
+    edges: the pairs (a, b) with an edge.
     """
-    legs = LETTERS[: len(leg_mults)]
-    subscripts = "ni," + ",".join("ni" + L for L in legs) + "->n" + legs
-    return np.einsum(subscripts, z, *[powers[m] for m in leg_mults])
+    neighbours = {a: set() for a in range(v)}
+    for a, b in edges:
+        neighbours[a].add(b)
+        neighbours[b].add(a)
+    order = []
+    while neighbours:
+        a = min(neighbours, key=lambda u: (len(neighbours[u]), u))
+        for u in neighbours[a]:
+            neighbours[u] |= neighbours[a] - {u}
+            neighbours[u].discard(a)
+        del neighbours[a]
+        order.append(a)
+    return order
 
 
-def efp_from_star(S, z, powers, graph):
-    """The EFP of a graph given the star tensor of its centre, the sum over the other v - 1 vertices of S
-    times their z and the edges among them: an array (n,). Costs n M^(v-1).
+# A factor is (axes, X): X an array (n, M, ..., M) with one particle axis per vertex in `axes` (a list of vertices),
+# after the event axis. z is the factor ([a], z) of vertex a, theta^m the factor ([a, b], theta^m) of an edge.
+
+
+def align(axes, X, target):
+    """X transposed and expanded (length-1 axes) so that it broadcasts over the axes `target`, a list containing `axes`."""
+    X = X.transpose([0] + [1 + axes.index(c) for c in target if c in axes])
+    present = [c for c in target if c in axes]
+    return X.reshape([X.shape[0]] + [X.shape[1 + present.index(c)] if c in axes else 1 for c in target])
+
+
+def product(factors):
+    """The elementwise product of factors over the union of their axes (in order of first appearance): a factor."""
+    target = []
+    for axes, _ in factors:
+        target += [c for c in axes if c not in target]
+    out = None
+    for axes, X in factors:
+        Y = align(axes, X, target)
+        out = Y if out is None else out * Y
+    return target, out
+
+
+def sum_out(a, factors):
+    """The sum over the particle at vertex a of the product of factors, all holding a: a factor without a.
+
+    Method: a factor whose axes lie inside another's is multiplied into it elementwise; what remains is at most two
+    groups (three or more: all but the first are multiplied into one), contracted over a by one batched matrix product
+    with the shared axes as the batch.
+    """
+    factors = sorted(factors, key=lambda f: -len(f[0]))
+    groups = []
+    for axes, X in factors:
+        for i, (group_axes, group_X) in enumerate(groups):
+            if set(axes) <= set(group_axes):
+                groups[i] = product([(group_axes, group_X), (axes, X)])
+                break
+        else:
+            groups.append((list(axes), X))
+    if len(groups) == 1:
+        axes, X = groups[0]
+        return [c for c in axes if c != a], X.sum(axis=1 + axes.index(a))
+    (la, L), (ra, R) = groups[0], (product(groups[1:]) if len(groups) > 2 else groups[1])
+    batch = [c for c in la if c in ra and c != a]  # axes of both groups: the batch of the matrix product
+    lf, rf = [c for c in la if c not in ra], [c for c in ra if c not in la]  # the row and column axes
+    dim = {c: L.shape[1 + la.index(c)] for c in la} | {c: R.shape[1 + ra.index(c)] for c in ra}
+    n = L.shape[0]
+
+    def size(axes):
+        return int(np.prod([dim[c] for c in axes], dtype=np.int64))
+
+    Lm = L.transpose([0] + [1 + la.index(c) for c in batch + lf + [a]]).reshape(n, size(batch), size(lf), dim[a])
+    Rm = R.transpose([0] + [1 + ra.index(c) for c in batch + [a] + rf]).reshape(n, size(batch), dim[a], size(rf))
+    out = batch + lf + rf
+    return out, np.matmul(Lm, Rm).reshape([n] + [dim[c] for c in out])
+
+
+def efp_eliminate(z, powers, graph):
+    """The EFP of a graph by vertex elimination: an array (n,); equals efp_one, with no intermediate larger than
+    n M^(treewidth + 1) instead of n M^v.
 
     Inputs:
-    S: star_tensor(z, powers, leg_mults) for the graph's star.
     z: measure(events).
     powers: {m: theta^m}, arrays (n, M, M).
     graph: (v, mults).
+
+    Method: the factors z of each vertex and theta^m of each edge; the vertices are summed out one at a time
+    (elimination_order, sum_out), each leaving a factor on the vertex's neighbours; the factors left at the end are
+    numbers per event, multiplied.
     """
     v, mults = graph
-    centre, legs, _ = star(graph)
-    letter = {b: LETTERS[k] for k, b in enumerate(b for b in range(v) if b != centre)}
-    subscripts = ["n" + "".join(letter[b] for b in legs)] + ["n" + letter[b] for b in letter]
-    operands = [S] + [z] * (v - 1)
-    for (a, b), m in zip(pairs(v), mults):
-        if m and centre not in (a, b):
-            subscripts.append("n" + letter[a] + letter[b])
-            operands.append(powers[m])
-    return np.einsum(",".join(subscripts) + "->n", *operands)
+    edges = [(a, b, m) for (a, b), m in zip(pairs(v), mults) if m]
+    factors = [([a], z) for a in range(v)] + [([a, b], powers[m]) for a, b, m in edges]
+    for a in elimination_order(v, [(a, b) for a, b, _ in edges]):
+        hold = [f for f in factors if a in f[0]]
+        factors = [f for f in factors if a not in f[0]] + [sum_out(a, hold)]
+    out = None
+    for _, X in factors:
+        out = X if out is None else out * X
+    return out
 
 
 def efps_general(events, V, D, drop_noncolourable=False):
@@ -278,18 +334,14 @@ def efps_general(events, V, D, drop_noncolourable=False):
     D: largest total edge multiplicity.
     drop_noncolourable: graphs.
 
-    Method: each EFP is efp_from_star, with the star tensor shared by the graphs whose star has the same leg
-    multiplicities; it equals efp_one, the direct formula.
+    Method: each EFP is efp_eliminate; it equals efp_one, the direct formula.
     """
     z, theta = measure(events)
     powers = {m: theta**m for m in range(1, D + 1)}
     column = {g: c for c, g in enumerate(graphs(V, D, events.shape[1], drop_noncolourable))}
     out = np.empty((len(events), len(column)))
-    leg_mults = {g: star(g)[2] for g in column}
-    for key, group in itertools.groupby(sorted(column, key=leg_mults.get), key=leg_mults.get):
-        S = star_tensor(z, powers, key)
-        for g in group:
-            out[:, column[g]] = efp_from_star(S, z, powers, g)
+    for g, c in column.items():
+        out[:, c] = efp_eliminate(z, powers, g)
     return out
 
 
@@ -330,9 +382,9 @@ def three_vertex_module():
 def efps_chunked(events, V, D, drop_noncolourable=False):
     """efps on slices of the events, joined in order; same input and output as efps.
 
-    Method: efps holds D arrays (n, M, M) and a few of up to (n, M^(V-1)), so each slice gets at most
-    CHUNK_BYTES of them; events are independent, so slicing changes no value. For V = 3 the slices are those
-    of the 3-vertex file's efps_chunked.
+    Method: efps holds D arrays (n, M, M) and a few of up to (n, M^(V-1)) (efp_eliminate's largest intermediate at
+    most), so each slice gets at most CHUNK_BYTES of them; events are independent, so slicing changes no value. For
+    V = 3 the slices are those of the 3-vertex file's efps_chunked.
     """
     n, M = events.shape[:2]
     rows = max(1, CHUNK_BYTES // (8 * (D * M**2 + 4 * M ** (V - 1))))

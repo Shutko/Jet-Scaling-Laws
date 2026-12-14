@@ -1,17 +1,23 @@
 """The key of an event type, where its files live, how its events are laid out in one table of rows, and how rows are read.
 
 A key is a dict of the physics choices that define an event type:
-    dict(process="Zqq", ecm=91.188, alpha_s=0.1365, alpha_s_running=True, massless=False, M=3, features="efpV3D20",
-         target="thrust", depth=4, normalize="none", sb2=0.1)
+    dict(process="Zqq", ecm=91.188, alpha_s=0.1365, alpha_s_running=True, massless=True, M=3, features="efpV3D20",
+         target="thrust", depth=4, normalize="none", sb2=0.1, gauss=None)
 process, ecm, alpha_s and alpha_s_running set the Pythia events, and massless whether the quarks are massless (Pythia's
 masses otherwise: u, d 0.33, s 0.5, c 1.5, b 4.8 GeV); M is the multiplicity of the parton snapshot taken
-from each event; features names the EFP set (efpV<V>D<D>: multigraphs of at most V vertices and D edges); target is
-the labelled target (thrust; the K-random target, defined by the kernel alone, needs no choice: KRR_TARGETS); depth
+from each event, or "shower" for the final state of the shower, each event with its own number of partons; features
+names the EFP set (efpV<V>D<D>: multigraphs of at most V vertices and D edges); target is the labelled target (thrust,
+or "none" for no labelled target, as for a shower key, where thrust's exact algorithm is out of reach; the K-random
+target, defined by the kernel alone, needs no choice: KRR_TARGETS); depth
 is the number of hidden layers of the ReLU network whose NTK is used; normalize says whether each standardized
 feature vector is then scaled to a fixed norm ("none": no, the default; "1"; "sqrt_n0": sqrt of the number of
 features); sb2 is the bias variance sigma_b^2 of the network (ntk_gpu.SB2 = 0.1 by default; 0 to drop the bias). The
-usual pairs: normalize "1" with sb2 0, or "sqrt_n0" with sb2 0.1. The sizes of the study are the globals below, the
-same for every key.
+usual pairs: normalize "1" with sb2 0, or "sqrt_n0" with sb2 0.1. gauss is None for the events themselves, an integer
+m for their m-Gaussian or "full" for their full Gaussian (GaussianAndCov/gaussian.py: rows drawn from a Gaussian with
+the top m eigenvalues of the covariance of the events' rows, or with their whole covariance; the rows as the key
+delivers them, standardized and normalized as its normalize field says, and the drawn rows are neither standardized nor
+normalized again). A Gaussian has no events, features or labels of its own. The sizes of the study are the globals
+below, the same for every key.
 
 The events of a key form one table of rows: row i is the i-th M-particle event over the seed files in seed order
 (seed file k holds about 1e5 events; the events without M - 2 emissions have no row). Its blocks, in order
@@ -25,6 +31,7 @@ standardization rows; a target is centred by its mean over the same rows.
 """
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -39,17 +46,31 @@ KRR_DRAWS = ((10_000, 2000), (100_000, 200))  # KRR: (p_max, number of draws) pe
 KRR_N_TEST = 10_000  # test events per draw
 KRR_TARGETS = ("thrust", "K-random")  # what each draw computes: "thrust" stands for the key's labelled target
 EVENTS_PER_SEED = 100_000  # Pythia events per seed file
-STEPS = ("events", "features", "targets", "spectra", "krr", "plots")  # run_all's default steps (pipeline.py)
+STEPS = ("events", "features", "targets", "spectra", "krr", "cov", "plots")  # run_all's default steps (pipeline.py)
 
 KEY_FIELDS = ("process", "ecm", "alpha_s", "alpha_s_running", "massless", "M", "features", "target", "depth", "normalize",
-              "sb2")
+              "sb2", "gauss")
 NORMALIZE = ("none", "1", "sqrt_n0")  # the values of a key's normalize field
 
 
 def event_name(key):
-    """The name of the key's events, e.g. Zqq_E91.188_as0.1365running_massive: the key fields the events depend on."""
-    return (f"{key['process']}_E{key['ecm']}_as{key['alpha_s']}" + ("running" if key["alpha_s_running"] else "fixed")
-            + ("_massless" if key["massless"] else "_massive"))
+    """The name of the key's events, the key fields the events depend on: Zqq_E91.188_as0.1365running_massive for
+    Pythia's Z -> q qbar; uniform_E91.188_M3 for uniform events (gen_uniform.py), which exist at one M and depend on
+    neither alpha_s nor the quark masses (those key fields are ignored); uniform_E91.188_as0.1365running_massless_shower
+    for the uniform shower, whose multiplicities are those of the Z shower with the same ecm, alpha_s and masses
+    (zqq_key); the events' name + _gauss<m> or _gaussfull for their m-Gaussian or full Gaussian."""
+    if key["process"] == "uniform" and key["M"] != "shower":
+        name = f"uniform_E{key['ecm']}_M{key['M']}"
+    else:
+        name = (f"{key['process']}_E{key['ecm']}_as{key['alpha_s']}" + ("running" if key["alpha_s_running"] else "fixed")
+                + ("_massless" if key["massless"] else "_massive") + ("_shower" if key["process"] == "uniform" else ""))
+    return name if key["gauss"] is None else f"{name}_gauss{key['gauss']}"
+
+
+def zqq_key(key):
+    """The key of the Z -> q qbar shower that a uniform shower key mirrors: the same key with process "Zqq"."""
+    assert key["process"] == "uniform" and key["M"] == "shower", "only a uniform shower mirrors a Z shower"
+    return {**key, "process": "Zqq"}
 
 
 def kernel_name(key):
@@ -72,6 +93,9 @@ def paths(key):
     tails (ends in <kernel_name>): <target>/L<depth>_N<n>_s<s>.npy, the target's tail T(1), ..., T(n); K-random/ for
         the K-random target.
     krr (ends in <kernel_name>/<target>): L<depth>_P<p_max>_NT<n_test>_gpu.npz, the losses of a set of KRR draws.
+    cov (ends in the normalization part of <kernel_name>: std, norm1 or normsqrtn0): cov_N<n>.npz, the covariance
+        spectra of the NTK samples (GaussianAndCov/cov_spectrum.py).
+    A Gaussian key (gauss = m) has no events, features or targets; its other folders are named by its own event name.
     """
     ev, M, f, t = event_name(key), f"M{key['M']}", key["features"], key["target"]
     kern = kernel_name(key)
@@ -82,6 +106,7 @@ def paths(key):
         spectra=DATA / "spectra" / ev / M / f / kern,
         tails=DATA / "tails" / ev / M / f / kern,
         krr=DATA / "krr" / ev / M / f / kern / t,
+        cov=DATA / "cov" / ev / M / f / kern.split("_sb")[0],  # the covariance depends on the normalization, not on sb2
     )
 
 
@@ -128,20 +153,29 @@ def draw_slices(p_max, k):
 
 
 def save_atomic(save, path, *args, **kwargs):
-    """save(path, *args, **kwargs) all or nothing: the file is written under the name <stem>.part<suffix> and renamed
-    to path at the end, so a job killed while writing leaves no half-written file under the final name (a rename is
-    one operation). save: np.save, np.savez, gen_Zqq.save, ...; numpy keeps a name that ends in its own suffix."""
+    """save(path, *args, **kwargs) all or nothing: the file is written under the name part<pid>_<name> and renamed to
+    path at the end, so a job killed while writing leaves no half-written file under the final name (a rename is one
+    operation; the part file it leaves never matches seed_files' names), and two jobs writing the same file (two keys
+    that share an event set, making its targets) do not write into one part file. save: np.save, np.savez,
+    gen_Zqq.save, ...; numpy keeps a name that ends in its own suffix."""
     path = Path(path)
-    part = path.with_name(f"{path.stem}.part{path.suffix}")
+    part = path.with_name(f"part{os.getpid()}_{path.name}")
     save(part, *args, **kwargs)
     os.replace(part, path)
 
 
+def seed_number(path):
+    """The seed of a file named seed<k>.<suffix>, or None for any other name (a part file, a stray file)."""
+    m = re.fullmatch(r"seed(\d+)", path.stem)
+    return int(m[1]) if m else None
+
+
 def seed_files(folder, suffix):
-    """The files seed1.<suffix>, seed2.<suffix>, ... in folder, in seed order; the seeds must be 1, 2, ... with no gap."""
-    files = sorted(folder.glob(f"seed*.{suffix}"), key=lambda p: int(p.stem[4:]))
-    assert [int(p.stem[4:]) for p in files] == list(range(1, len(files) + 1)), f"seeds with a gap in {folder}"
-    return files
+    """The files seed1.<suffix>, seed2.<suffix>, ... in folder, in seed order, other files ignored; the seeds must be
+    1, 2, ... with no gap."""
+    seeds = {seed_number(p): p for p in folder.glob(f"*.{suffix}") if seed_number(p) is not None}
+    assert sorted(seeds) == list(range(1, len(seeds) + 1)), f"seeds with a gap in {folder}"
+    return [seeds[s] for s in sorted(seeds)]
 
 
 @lru_cache(maxsize=None)
@@ -183,11 +217,14 @@ def standardization(key):
 
     Output:
     mean, sd: standardizer's, over the N_STD standardization rows of the features.
-    y_mean: the labelled target's mean over the same rows.
+    y_mean: the labelled target's mean over the same rows; None for a key with target "none".
+    For a Gaussian key, whose rows are drawn and carry no labels, three Nones.
     """
+    if key["gauss"] is not None:
+        return None, None, None
     p, std = paths(key), slice(layout()["std_start"], layout()["std_start"] + N_STD)
     mean, sd = standardizer(read_rows(p["features"], std))
-    return mean, sd, read_rows(p["targets"], std).mean()
+    return mean, sd, None if key["target"] == "none" else read_rows(p["targets"], std).mean()
 
 
 def normalize_rows(X, normalize):
@@ -203,20 +240,26 @@ def normalize_rows(X, normalize):
 
 def standardized_rows(key, rows, mean, sd, y_mean):
     """The standardized, then normalized (normalize_rows, by the key's normalize field), features and the centred
-    labels of the table's rows in the slice `rows`: X (len(rows), n0), y (len(rows),).
+    labels of the table's rows in the slice `rows`: X (len(rows), n0), y (len(rows),), or None with target "none". For
+    a Gaussian key, X is drawn instead (GaussianAndCov/gaussian.py) and y is None: its rows carry no labels.
 
     Inputs:
     rows: a slice of the row table (sample_slices, draw_slices).
     mean, sd, y_mean: standardization(key)'s.
     """
+    if key["gauss"] is not None:
+        from GaussianAndCov.gaussian import gaussian_rows  # imported here: gaussian.py imports this module
+
+        return gaussian_rows(key, rows), None
     p = paths(key)
     X = normalize_rows((read_rows(p["features"], rows) - mean) / sd, key["normalize"])
-    return X, read_rows(p["targets"], rows) - y_mean
+    return X, None if key["target"] == "none" else read_rows(p["targets"], rows) - y_mean
 
 
 def key_from_args(parser):
     """Adds the key's fields to an argparse parser as required flags (--process, --ecm, --alpha-s, --alpha-s-running or
-    --alpha-s-fixed, --massless or --massive, --M, --features, --target, --depth, --normalize, --sb2)."""
+    --alpha-s-fixed, --massless or --massive, --M (a number or shower), --features, --target (thrust or none), --depth,
+    --normalize, --sb2), and --gauss m or --gauss full, optional (absent: the events themselves)."""
     parser.add_argument("--process", required=True)
     parser.add_argument("--ecm", type=float, required=True)
     parser.add_argument("--alpha-s", type=float, required=True)
@@ -226,12 +269,13 @@ def key_from_args(parser):
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--massless", dest="massless", action="store_true")
     group.add_argument("--massive", dest="massless", action="store_false")
-    parser.add_argument("--M", type=int, required=True)
+    parser.add_argument("--M", type=lambda v: v if v == "shower" else int(v), required=True, metavar="M|shower")
     parser.add_argument("--features", required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--depth", type=int, required=True)
     parser.add_argument("--normalize", choices=NORMALIZE, required=True)
     parser.add_argument("--sb2", type=float, required=True)
+    parser.add_argument("--gauss", type=lambda v: v if v == "full" else int(v), default=None, metavar="m|full")
 
 
 def key_of(args):

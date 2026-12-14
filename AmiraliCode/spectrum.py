@@ -5,29 +5,23 @@ tridiagonal T = Q^T K Q by Householder reflections (cuSOLVER sytrd, sytrd_gpu; t
 K's memory), and T's eigenvalues come from LAPACK's sterf on the CPU (all_eigenvalues). The route is backward
 stable: each eigenvalue is exact for a matrix within about n EPS ||K|| of K, so it carries an absolute error of order
 n EPS lambda_1 (1e-11 lambda_1 at n = 1e5, a bound; the measured error is far smaller), far below the sampling
-uncertainties of the trusted modes k <= N/30, and the reason the far tail is not trusted. For a labelled target the
+uncertainties of the modes that are trusted (post_processing.trusted_range), and the reason the far tail is not
+trusted. For a labelled target the
 powers p_j = (u_j . y)^2 / n need the eigenvectors u_j = Q z_j of K, z_j those of T; u_j . y = z_j . (Q^T y), so Q^T y
 is formed once on the GPU (qt_vector_gpu) and the z_j come from LAPACK's stemr on the CPU (target_powers), never the
-n x n matrix U. For the K-random target p_j = lambda_j. A spectrum of N events is trusted as an estimate of the
-N -> infinity spectrum for k <= trusted_k(N) = N / 30; the files hold all n eigenvalues.
+n x n matrix U. For the K-random target p_j = lambda_j. The files hold all n eigenvalues; how far in k a spectrum of
+N events is trusted as an estimate of the N -> infinity spectrum is measured afterwards (post_processing.trusted_range).
 
-cupy and the cuSOLVER call are inside the GPU functions, so that CPU code (plots/ntk_r_krr.py, for trusted_k) can
-import this file.
+cupy and the cuSOLVER call are inside the GPU functions, so that CPU code can import this file.
 """
 
 import ctypes
 
 import numpy as np
 
-TRUST = 1 / 30
 _LOWER = 0  # CUBLAS_FILL_MODE_LOWER: the lower triangle of K is the one sytrd reads
 CANARY = -1.2345678912345e301  # fills the guard after sytrd's workspace; the guard must be unchanged afterwards
 GUARD = 40_000_000  # doubles of guard (320 MB)
-
-
-def trusted_k(N):
-    """The number of modes a spectrum of N events is trusted for: int(N / 30)."""
-    return int(N * TRUST)
 
 
 # The spectrum

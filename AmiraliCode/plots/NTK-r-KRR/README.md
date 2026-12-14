@@ -1,1 +1,0 @@
-Per event type (one subfolder per event name and key): the NTK spectrum and a(k), the r plot and r(k) per target, the KRR learning curve and gamma(P'), the local exponents of the three laws on one axis, the two uncertainties of each, and the exponent tables (plots/ntk_r_krr.py, save_all).

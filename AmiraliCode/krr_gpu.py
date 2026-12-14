@@ -32,9 +32,9 @@ def krr_gpu(X_train, y_train, X_test, y_test, depth=4, sb2=SB2, targets=("thrust
 
     Inputs:
     X_train: the P training events, standardized, one per row: a numpy array (P, n0); the fit at P' uses the first P'.
-    y_train: their centred labels, (P,).
+    y_train: their centred labels, (P,); None if "thrust" is not among the targets.
     X_test: the n test events, the same way, (n, n0); none may also be a training event.
-    y_test: their centred labels, (n,).
+    y_test: their centred labels, (n,); None likewise.
     depth, sb2: the number of hidden layers and the bias variance (ntk_gpu).
     targets: "thrust" (the labelled target) and/or "K-random" (KRR_TARGETS in keys.py).
     panel_width: the columns per panel of the Cholesky factor (kernel_panels_gpu); memory and speed, not results.
@@ -54,7 +54,7 @@ def krr_gpu(X_train, y_train, X_test, y_test, depth=4, sb2=SB2, targets=("thrust
     # them over)
     X_train, X_test = cp.asarray(X_train, dtype=np.float64), cp.asarray(X_test, dtype=np.float64)
     L_panels, rho = cholesky_train_gpu(X_train, depth, sb2, panel_width)
-    z = train_labels_gpu(L_panels, y_train, panel_width)
+    z = train_labels_gpu(L_panels, y_train, panel_width) if "thrust" in targets else None
     # From here on: the test events, a chunk at a time, for the targets.
     n = len(X_test)
     P_array = checkpoints(len(X_train))
@@ -71,7 +71,8 @@ def krr_gpu(X_train, y_train, X_test, y_test, depth=4, sb2=SB2, targets=("thrust
     for i in range(0, n, chunk):
         c = slice(i, i + chunk)  # this chunk: the test events i, ..., i + chunk - 1 (fewer in the last chunk)
         # err2[target][j, m] = e^2 of the chunk's m-th test event at P' = P_array[j], a cupy array per target
-        err2 = test_errors_gpu(L_panels, X_train, X_test[c], P_array, targets, z, y_test[c], depth, sb2, panel_width)
+        err2 = test_errors_gpu(L_panels, X_train, X_test[c], P_array, targets, z, None if y_test is None else y_test[c],
+                               depth, sb2, panel_width)
         for target in targets:
             sum1[target] += err2[target].sum(axis=1)
             sum2[target] += (err2[target] ** 2).sum(axis=1)

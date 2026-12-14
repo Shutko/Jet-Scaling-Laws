@@ -1,58 +1,92 @@
 """Everything for one event type, from its key (keys.py): events, features, targets, NTK spectra, tails, KRR draws.
 
 run_all(key) runs the steps in order; each data step writes files into paths(key) and skips a file that exists (the
-plots step rewrites its figures in plots/NTK-r-KRR), so a step can be run again, or alone (steps=("spectra",)). The
+plots step rewrites its figures in plots/{pdf,png,tables}/NTK-r-KRR), so a step can be run again, or alone (steps=("spectra",)). The
 GPU modules (spectrum.py, krr_gpu.py) and Pythia are imported inside the steps that need them, so that a CPU job never
 imports cupy and a GPU job never imports pythia8mc.
 
 Command line (jobs/*.sbatch): python pipeline.py --steps spectra --process Zqq --ecm 91.188 --alpha-s 0.1365
---alpha-s-running --massive --M 3 --features efpV3D20 --target thrust --depth 4 --normalize none --sb2 0.1 [--workers 64]
-[--part i n]; the spectra step makes the spectra and the tails
+--alpha-s-running --massless --M 3 --features efpV3D20 --target thrust --depth 4 --normalize none --sb2 0.1
+[--gauss m|full] [--targets K-random] [--workers 64] [--part i n]; the spectra step makes the spectra and the tails.
+--targets says which targets the tails and the KRR losses are computed for (KRR_TARGETS; both by default); the runs
+from 2026-12-13 on ask for K-random only (jobs/key.sh).
 """
 
 import re
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from itertools import repeat
+from pathlib import Path
 
 import numpy as np
 
 from keys import (EVENTS_PER_SEED, KRR_DRAWS, KRR_N_TEST, KRR_TARGETS, NTK_SAMPLES, NTK_SIZES, STEPS, draw_slices,
-                  key_from_args, key_of, layout, paths, sample_slices, save_atomic, seed_files, standardization,
-                  standardized_rows)
+                  key_from_args, key_of, layout, paths, sample_slices, save_atomic, seed_files, seed_number,
+                  standardization, standardized_rows, zqq_key)
+
+HIST_SEEDS = 10  # seed files of the Z shower whose final multiplicities a uniform shower draws from (1e6 showers)
+STALE_SECONDS = 3600  # a part file (keys.save_atomic) older than this was left by a killed job: deleted
 from targets import TARGETS
 
 if not __debug__:  # the numerical guards of the steps are asserts, which python -O would skip
     raise SystemExit("pipeline.py refuses to run under python -O: its checks are asserts")
 
 
-def run_all(key, steps=STEPS, workers=1, part=(0, 1)):
+def run_all(key, steps=STEPS, workers=1, part=(0, 1), targets=KRR_TARGETS):
     """Everything for the event type key: the steps in order, each skipping the files that exist.
 
     Inputs:
     key: the event type (keys.py).
-    steps: which of "events", "features", "targets", "spectra" (spectra and tails), "krr", "plots" to run.
+    steps: which of "events", "features", "targets", "spectra" (spectra and tails), "krr", "cov" (the covariance
+        spectra, GaussianAndCov/), "plots" to run, or "clean" (not among STEPS: remove_features). For a Gaussian key,
+        whose rows are drawn (keys.py), the first three have nothing to make and do nothing.
     workers: processes for the CPU steps (events, features, targets).
     part: (i, n): the features and targets steps do seed files i, i + n, i + 2n, ... only, and the spectra step the
         sample pairs i, i + n, ... of the list (N, s) over NTK_SIZES then NTK_SAMPLES (a job array's share).
+    targets: the targets of the tails and the KRR losses, of KRR_TARGETS.
     """
-    if "events" in steps:
+    gaussian = key["gauss"] is not None
+    if "events" in steps and not gaussian:
         make_events(key, layout()["end"], workers)
-    if "features" in steps:
+    if "features" in steps and not gaussian:
         make_features(key, workers, part)
-    if "targets" in steps:
+    if "targets" in steps and not gaussian and key["target"] != "none":
         make_targets(key, workers, part)
     if "spectra" in steps:
         pairs = [(N, s) for N in NTK_SIZES for s in range(NTK_SAMPLES)]
+        std = None  # the standardization, read once per job by the first sample pair that has work
         for N, s in pairs[part[0] :: part[1]]:
-            save_spectra(key, N, s)
+            std = save_spectra(key, N, s, targets, std) or std
     if "krr" in steps:
         for p_max, n_draws in KRR_DRAWS:
-            save_krr_draws(key, p_max, n_draws)
+            save_krr_draws(key, p_max, n_draws, targets)
+    if "cov" in steps:
+        from GaussianAndCov.cov_spectrum import save_cov_spectrum  # the covariance spectra of the NTK samples
+
+        save_cov_spectrum(key)
     if "plots" in steps:
         from plots.ntk_r_krr import save_all  # imported here: matplotlib is needed only for this step
 
         save_all(key)
+    if "clean" in steps:
+        remove_features(key)
+
+
+def remove_features(key):
+    """Deletes the key's features folder (paths(key)), the large per-seed files, once every spectrum, tail and KRR file
+    of the key exists; the clean step (jobs/clean.sbatch), not among STEPS. Stops, deleting nothing, if a file is
+    missing: the features are still needed for a rerun. The targets, which keys with other feature sets share, stay."""
+    import shutil
+
+    p = paths(key)
+    expected = [p["spectra"] / sample_name(key, n, s) for N in NTK_SIZES for s in range(NTK_SAMPLES) for n in (N, N // 2)]
+    expected += [p["tails"] / "K-random" / sample_name(key, n, s) for N in NTK_SIZES for s in range(NTK_SAMPLES) for n in (N, N // 2)]
+    expected += [p["krr"] / f"L{key['depth']}_P{p_max}_NT{KRR_N_TEST}_gpu.npz" for p_max, _ in KRR_DRAWS]
+    missing = [f for f in expected if not f.exists()]
+    assert not missing, f"{len(missing)} of the key's spectra, tail or KRR files are missing, e.g. {missing[0]}: nothing deleted"
+    if p["features"].exists():
+        shutil.rmtree(p["features"])
+        print(p["features"], "deleted")
 
 
 # Events, features, targets: one file per seed
@@ -68,37 +102,79 @@ def make_events(key, n_rows, workers=1):
 
     Method: the gaps a killed job left in the seed numbers are filled first, then new seeds follow the last one.
     """
+    if key["process"] != "uniform" and key["M"] != "shower":
+        from gen_Zqq import SNAPSHOT_MAX
+
+        assert key["M"] <= SNAPSHOT_MAX, f"M = {key['M']}: the seed files keep snapshots up to {SNAPSHOT_MAX} partons only"
+    if key["process"] == "uniform" and key["M"] == "shower":
+        hist = multiplicity_histogram(key)  # read once here: it stops early if the Z shower's events are missing
     folder = paths(key)["events"]
     folder.mkdir(parents=True, exist_ok=True)
-    present = {int(p.stem[4:]) for p in folder.glob("seed*.npz")}
+    remove_stale_parts(folder)
+    present = {seed_number(p) for p in folder.glob("*.npz") if seed_number(p) is not None}
     missing = [s for s in range(1, max(present, default=0) + 1) if s not in present]  # the gaps a killed job left
+    extra = (hist,) if key["process"] == "uniform" and key["M"] == "shower" else ()
     if missing:
         with ProcessPoolExecutor(workers) as pool:
-            list(pool.map(generate_seed, repeat(key), missing))
+            list(pool.map(generate_seed, repeat(key), missing, *map(repeat, extra)))
     files = seed_files(folder, "npz")
     while events_at_M(files, key["M"]) < n_rows:
         batch = range(len(files) + 1, len(files) + 1 + workers)
         with ProcessPoolExecutor(workers) as pool:
-            files += list(pool.map(generate_seed, repeat(key), batch))
+            files += list(pool.map(generate_seed, repeat(key), batch, *map(repeat, extra)))
     return files
 
 
+def remove_stale_parts(folder):
+    """Deletes the part files (keys.save_atomic's temporaries) in folder older than STALE_SECONDS: a job killed while
+    writing (a time limit) leaves them. The age guard keeps a live writer's file: another key's job may be writing the
+    targets of the same event set at the same time."""
+    for f in Path(folder).glob("part*_*"):
+        if time.time() - f.stat().st_mtime > STALE_SECONDS:
+            f.unlink()
+            print(f, "stale, deleted")
+
+
 def events_at_M(files, M):
-    """The number of events with an M-particle snapshot in the seed files (the rows they give at M)."""
-    return sum(len(np.load(f)[f"snap{M - 2}_event"]) for f in files)
+    """The number of events with an M-particle snapshot in the seed files (the rows they give at M); every event for
+    M = "shower"."""
+    return sum(len(np.load(f)["final_M" if M == "shower" else f"snap{M - 2}_event"]) for f in files)
 
 
-def generate_seed(key, seed):
-    """One seed file of EVENTS_PER_SEED Pythia events of the key's process, seed<seed>.npz: its path (skipped if it exists)."""
-    import gen_Zqq  # imported here: it needs pythia8mc, which only the CPU environment has
+def multiplicity_histogram(key):
+    """The final multiplicities of the Z shower that the uniform shower key mirrors (zqq_key), counted over its first
+    HIST_SEEDS seed files: a dict M -> count. Stops if those seed files are not there yet."""
+    folder = paths(zqq_key(key))["events"]
+    files = [folder / f"seed{s}.npz" for s in range(1, HIST_SEEDS + 1)]
+    assert all(f.exists() for f in files), f"the uniform shower needs seed1-{HIST_SEEDS} of the Z shower in {folder} first"
+    M, counts = np.unique(np.concatenate([np.load(f)["final_M"] for f in files]), return_counts=True)
+    return dict(zip(M.tolist(), counts.tolist()))
 
+
+def generate_seed(key, seed, hist=None):
+    """One seed file of EVENTS_PER_SEED events of the key's process (Pythia's Z -> q qbar, or uniform events at the key's
+    M, or the uniform shower with the multiplicities drawn from hist), seed<seed>.npz: its path (skipped if it exists)."""
     path = paths(key)["events"] / f"seed{seed}.npz"
-    if not path.exists():
+    if path.exists():
+        return path
+    if key["process"] == "uniform" and key["M"] == "shower":  # the uniform shower (gen_uniform.py), no Pythia
+        import gen_uniform
+
+        events, M = gen_uniform.generate_shower(EVENTS_PER_SEED, seed, hist, key["ecm"])
+        save_atomic(gen_uniform.save_shower, path, events, M, seed, key["ecm"])
+    elif key["process"] == "uniform":  # M massless particles uniform in phase space (gen_uniform.py), no Pythia
+        import gen_uniform
+
+        events = gen_uniform.generate(EVENTS_PER_SEED, seed, key["M"], key["ecm"])
+        save_atomic(gen_uniform.save, path, events, seed, key["M"], key["ecm"])
+    else:
+        import gen_Zqq  # imported here: it needs pythia8mc, which only the CPU environment has
+
         settings = dict(ecm=key["ecm"], alpha_s=key["alpha_s"], alpha_s_order=int(key["alpha_s_running"]),
                         massless=key["massless"])
         finals, snaps, version = gen_Zqq.generate(EVENTS_PER_SEED, seed, **settings)
         save_atomic(gen_Zqq.save, path, finals, snaps, version, seed, **settings)
-        print(path)
+    print(path)
     return path
 
 
@@ -116,29 +192,64 @@ def make_features(key, workers=1, part=(0, 1)):
     workers: seed files done at once, one process each.
     part: (i, n): only the seed files i, i + n, ... (counting from 0), for a job array.
     """
-    files = seed_files(paths(key)["events"], "npz")[part[0] :: part[1]]
+    p = paths(key)
+    files = seed_files(p["events"], "npz")
+    assert files, f"no seed files in {p['events']}: run the events step first"
+    if part[0] == 0:  # the first task checks the event set is complete (the chain's later steps wait for every task)
+        have = events_at_M(files, key["M"])
+        assert have >= layout()["end"], f"the seed files hold {have} rows at M = {key['M']}, the row table needs {layout()['end']}: run the events step first"
+    p["features"].mkdir(parents=True, exist_ok=True)
+    remove_stale_parts(p["features"])
     with ProcessPoolExecutor(workers) as pool:
-        list(pool.map(features_of_seed, repeat(key), files))
+        list(pool.map(features_of_seed, repeat(key), files[part[0] :: part[1]]))
 
 
 def features_of_seed(key, event_file):
     """The features of one seed file's M-particle snapshot (EFP_Vvertex_features_generation.efps_chunked), saved. With
     massless quarks the EFPs of graphs that cannot be M-coloured vanish identically and are dropped (drop_noncolourable);
-    with masses they are kept."""
+    with masses they are kept. For a shower key, the final states' features, computed by multiplicity (by_multiplicity)
+    with every graph kept."""
     from EFP_Vvertex_features_generation import efps_chunked
 
     out = paths(key)["features"] / f"{event_file.stem}.npy"
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
         V, D = feature_set(key["features"])
-        save_atomic(np.save, out, efps_chunked(np.load(event_file)[f"snap{key['M'] - 2}_p"], V, D, drop_noncolourable=key["massless"]))
+        with np.load(event_file) as f:
+            if key["M"] == "shower":
+                X = by_multiplicity(f["final_p"], f["final_M"], lambda events: efps_chunked(events, V, D))
+            else:
+                X = efps_chunked(f[f"snap{key['M'] - 2}_p"], V, D, drop_noncolourable=key["massless"])
+        save_atomic(np.save, out, X)
         print(out)
+
+
+def by_multiplicity(p, M, fn):
+    """fn applied to the events of each multiplicity in turn, the rows put back in event order: an array (n, columns).
+
+    Inputs:
+    p: the final states (n, M_max, 4), event i's M[i] particles first, then rows of zeros (gen_Zqq.pad).
+    M: the multiplicities (n,).
+    fn: events (m, M, 4) of one multiplicity -> an array (m, columns), the same columns for every M.
+    """
+    out = None
+    for m in np.unique(M):
+        rows = np.flatnonzero(M == m)
+        block = fn(p[rows, :m])
+        if out is None:
+            out = np.empty((len(p), block.shape[1]), block.dtype)
+        out[rows] = block
+    return out
 
 
 def make_targets(key, workers=1, part=(0, 1)):
     """The labelled target of each seed file's M-particle snapshot, seed<k>.npy in paths(key)["targets"], aligned with
-    the feature rows. Inputs as make_features."""
-    files = seed_files(paths(key)["events"], "npz")[part[0] :: part[1]]
+    the feature rows. Inputs as make_features. Stops for a key with target "none" or M = "shower"."""
+    assert key["target"] != "none" and key["M"] != "shower", "no labelled target for this key"
+    p = paths(key)
+    files = seed_files(p["events"], "npz")[part[0] :: part[1]]
+    p["targets"].mkdir(parents=True, exist_ok=True)
+    remove_stale_parts(p["targets"])
     with ProcessPoolExecutor(workers) as pool:
         list(pool.map(target_of_seed, repeat(key), files))
 
@@ -161,13 +272,25 @@ def sample_name(key, n, s):
     return f"L{key['depth']}_N{n}_s{s}.npy"
 
 
-def save_spectra(key, N, s):
-    """The spectrum and both targets' tails of NTK sample s of size N and of its half, one dense eigensolve each.
+def tail_folders(key, targets):
+    """The tails folder of each target in `targets`: paths(key)["tails"] / <the key's labelled target> for "thrust",
+    / K-random for "K-random" (a dict target -> Path)."""
+    assert all(target in KRR_TARGETS for target in targets), targets
+    assert "thrust" not in targets or key["target"] != "none", "the key has no labelled target: ask for K-random only"
+    return {target: paths(key)["tails"] / (key["target"] if target == "thrust" else target) for target in targets}
+
+
+def save_spectra(key, N, s, targets=KRR_TARGETS, std=None):
+    """The spectrum and the targets' tails of NTK sample s of size N and of its half, one dense eigensolve each.
+
+    Inputs:
+    std: the key's standardization (mean, sd, y_mean), read here if None (a read of the N_STD rows, done once per job:
+        run_all passes the first call's along).
 
     Output: for the sample (n = N) and its half (n = N/2), L<depth>_N<n>_s<s>.npy (sample_name) in
-    paths(key)["spectra"], all n eigenvalues of K / n largest first (spectrum.all_eigenvalues), and in
-    paths(key)["tails"] / <target> for the labelled target and K-random, T(1), ..., T(n) (spectrum.tail_sum). A matrix
-    (the sample or its half) whose spectrum file and both tail files exist is skipped.
+    paths(key)["spectra"], all n eigenvalues of K / n largest first (spectrum.all_eigenvalues), and in each target's
+    tails folder (tail_folders) T(1), ..., T(n) (spectrum.tail_sum). A matrix (the sample or its half) whose spectrum
+    file and tail files exist is skipped. Returns the standardization used, or None when both matrices were skipped.
 
     Method: one reduction per matrix (spectrum.reduce_gpu); the eigenvalues from it (all_eigenvalues); the labelled
     target's powers from Q^T y (qt_vector_gpu, then the reflectors are freed) and T's eigenvectors (target_powers);
@@ -180,14 +303,20 @@ def save_spectra(key, N, s):
     from spectrum import all_eigenvalues, qt_vector_gpu, reduce_gpu, target_powers, tail_sum
 
     assert N // 2 not in NTK_SIZES, "a half's size equals a sample size: the files would clash"
-    p, (mean, sd, y_mean) = paths(key), standardization(key)
+    p, folders = paths(key), tail_folders(key, targets)
+    todo = []  # the matrices whose files are missing, found before any row is read
     for rows in sample_slices(N, s):
         n = rows.stop - rows.start
         name = sample_name(key, n, s)
-        outputs = [p["spectra"] / name] + [p["tails"] / t / name for t in (key["target"], "K-random")]
-        if all(f.exists() for f in outputs):  # the spectrum and both tails
+        outputs = [p["spectra"] / name] + [folder / name for folder in folders.values()]
+        if all(f.exists() for f in outputs):  # the spectrum and the tails
             print(p["spectra"] / name, "and its tails exist, skipped")
-            continue
+        else:
+            todo.append((rows, n, name))
+    if not todo:
+        return None
+    mean, sd, y_mean = std = standardization(key) if std is None else std
+    for rows, n, name in todo:
         X, y = standardized_rows(key, rows, mean, sd, y_mean)  # y is centred already
         t = time.perf_counter()
         trace = float(ntk_diag(cp.asarray(X), key["depth"], sb2=key["sb2"]).mean())  # mean K(x, x) = sum of the eigenvalues of K / n
@@ -195,18 +324,24 @@ def save_spectra(key, N, s):
         del X
         lam = all_eigenvalues(d, e) / n
         assert abs(lam.sum() - trace) <= 10 * n * EPS * trace, "the eigenvalues do not sum to the trace"
-        q = qt_vector_gpu(K, tau, y)
+        tails = {}
+        if "thrust" in targets:
+            assert y is not None, "the key's rows carry no labels (a Gaussian key, or target none): no labelled target to compute"
+            q = qt_vector_gpu(K, tau, y)
+            assert abs(np.linalg.norm(q) - np.linalg.norm(y)) <= 10 * n * EPS * np.linalg.norm(y), "Q^T y changed the norm of y"
+            tails["thrust"] = tail_sum(target_powers(d, e, q))
+            assert abs(tails["thrust"][0] - y @ y / n) <= 10 * n * EPS * (y @ y / n), "the powers do not sum to |y|^2 / n"
+        if "K-random" in targets:
+            tails["K-random"] = tail_sum(lam)
         del K, tau
         cp.get_default_memory_pool().free_all_blocks()
-        assert abs(np.linalg.norm(q) - np.linalg.norm(y)) <= 10 * n * EPS * np.linalg.norm(y), "Q^T y changed the norm of y"
-        tails = {key["target"]: tail_sum(target_powers(d, e, q)), "K-random": tail_sum(lam)}
-        assert abs(tails[key["target"]][0] - y @ y / n) <= 10 * n * EPS * (y @ y / n), "the powers do not sum to |y|^2 / n"
         for target, T in tails.items():
-            (p["tails"] / target).mkdir(parents=True, exist_ok=True)
-            save_atomic(np.save, p["tails"] / target / name, T)
+            folders[target].mkdir(parents=True, exist_ok=True)
+            save_atomic(np.save, folders[target] / name, T)
         p["spectra"].mkdir(parents=True, exist_ok=True)
         save_atomic(np.save, p["spectra"] / name, lam)
         print(p["spectra"] / name, f"and the tails, {time.perf_counter() - t:.0f} s")
+    return std
 
 
 # KRR draws
@@ -214,7 +349,7 @@ def save_spectra(key, N, s):
 
 def draws(key, p_max, n_draws, mean, sd, y_mean):
     """The draws of the KRR set with p_max, one after the other (a generator): (X_train, y_train, X_test, y_test), each
-    draw's p_max training and KRR_N_TEST test rows (draw_slices), standardized and centred."""
+    draw's p_max training and KRR_N_TEST test rows (draw_slices), standardized and centred (y None for a Gaussian key)."""
     for k in range(n_draws):
         train, test = draw_slices(p_max, k)
         X_train, y_train = standardized_rows(key, train, mean, sd, y_mean)
@@ -238,30 +373,35 @@ def read_ahead(items):
             yield item
 
 
-def save_krr_draws(key, p_max, n_draws):
+def save_krr_draws(key, p_max, n_draws, targets=KRR_TARGETS):
     """The losses of the n_draws KRR draws with p_max training and KRR_N_TEST test events each, on the GPU.
 
     Output: L<depth>_P<p_max>_NT<n_test>_gpu.npz in paths(key)["krr"], holding P_array (the checkpoints P'),
-    L_<target> for each target in KRR_TARGETS (shape (n_draws, len(P_array)): row k is draw k's loss at each P'),
-    seconds (each draw's time in krr_gpu), p_max, n_test, n_draws, depth, sb2 and normalize. Skipped if it exists.
+    L_<target> for each target in `targets` (shape (n_draws, len(P_array)): row k is draw k's loss at each P'),
+    seconds (each draw's time in krr_gpu), p_max, n_test, n_draws, depth, sb2 and normalize. Skipped if it exists and
+    holds every target asked for; stops if it exists without one of them (made with fewer targets: move it away to redo).
 
     Method: krr_gpu on each draw in turn, while the next draw's events are read and standardized (read_ahead).
     """
     from krr_gpu import krr_gpu  # imported here: cupy
 
+    assert all(target in KRR_TARGETS for target in targets), targets
     out = paths(key)["krr"] / f"L{key['depth']}_P{p_max}_NT{KRR_N_TEST}_gpu.npz"
     if out.exists():
-        with np.load(out) as f:  # the file's draw count must be the one KRR_DRAWS asks for
+        with np.load(out) as f:  # the file's draw count must be the one KRR_DRAWS asks for, and its targets those asked
             assert int(f["n_draws"]) == n_draws, f"{out} holds {int(f['n_draws'])} draws; KRR_DRAWS asks for {n_draws}"
+            missing = [target for target in targets if "L_" + target not in f]
+            assert not missing, f"{out} lacks the targets {missing}: move it away to compute them"
         print(out, "exists, skipped")
         return
     assert n_draws > 0, n_draws
     mean, sd, y_mean = standardization(key)
-    L = {target: [] for target in KRR_TARGETS}  # each draw's loss (not the Cholesky factor), one list per target
+    L = {target: [] for target in targets}  # each draw's loss (not the Cholesky factor), one list per target
     seconds = []
     for X_train, y_train, X_test, y_test in read_ahead(draws(key, p_max, n_draws, mean, sd, y_mean)):
+        assert "thrust" not in targets or y_train is not None, "the key's rows carry no labels (a Gaussian key, or target none): no labelled target to compute"
         t = time.perf_counter()
-        res = krr_gpu(X_train, y_train, X_test, y_test, key["depth"], key["sb2"], KRR_TARGETS)
+        res = krr_gpu(X_train, y_train, X_test, y_test, key["depth"], key["sb2"], targets)
         seconds.append(time.perf_counter() - t)
         for target in L:
             L[target].append(res["L_" + target])
@@ -276,9 +416,10 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--steps", nargs="+", default=STEPS, choices=STEPS)
+    parser.add_argument("--steps", nargs="+", default=STEPS, choices=STEPS + ("clean",))
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--part", type=int, nargs=2, default=(0, 1), metavar=("I", "N"))
+    parser.add_argument("--targets", nargs="+", default=KRR_TARGETS, choices=KRR_TARGETS)
     key_from_args(parser)
     a = parser.parse_args()
-    run_all(key_of(a), a.steps, a.workers, tuple(a.part))
+    run_all(key_of(a), a.steps, a.workers, tuple(a.part), tuple(a.targets))

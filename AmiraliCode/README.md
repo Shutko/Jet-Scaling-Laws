@@ -33,12 +33,13 @@ run_all(key)                                          pipeline.py
 │     ├─ train_labels_gpu → forward_solve_gpu                   z = L⁻¹ y
 │     └─ test_errors_gpu → ntk_gpu, forward_solve_gpu           each test event's e² at every P', both targets
 │        → L(P') per draw → krr/<target>/L4_P<p_max>_NT<n_test>_gpu.npz
-└─ plots.ntk_r_krr.save_all(key)                     the figures and the exponent tables → plots/NTK-r-KRR/<ev>/…
+└─ plots.ntk_r_krr.save_all(key)                     the figures and the exponent tables → plots/{pdf,png}/NTK-r-KRR/<ev>/…
 
 post_processing.py, beside it: load_spectra, spectrum_mean, richardson_*, the plain fits fit_alpha, fit_r, fit_gamma (exponent
 and intercept of one curve), the exponents of the mean curve with their two uncertainties alpha_with_uncertainties,
 r_with_uncertainties, gamma_with_uncertainties (each the triple (value, u_samples, u_fit)), and their local versions on the
-windows of window_centres: local_alpha (a(k)), local_r (r(k)), local_gamma (γ(P')); load_tails, load_krr_draws, krr_table,
+windows of window_centres: local_alpha (a(k)), local_r (r(k)), local_gamma (γ(P')); the trusted range: local_alpha_samples,
+moving_average, departure, deviation, spectrum_departure, alpha_departure, trusted_range (k* and (N_BIG / N_SMALL) k*); load_tails, load_krr_draws, krr_table,
 KRR_final_loss_fn (L(P') and its SEM over the draws).
 ```
 
@@ -48,20 +49,23 @@ KRR_final_loss_fn (L(P') and its SEM over the draws).
 |---|---|
 | `keys.py` | the key, `event_name`, `kernel_name`, `paths`, the sizes of the study (globals), the row table (`layout`, `sample_slices`, `draw_slices`), the readers (`read_rows`, `standardization`, `normalize_rows`, `standardized_rows`), the command-line flags |
 | `ntk_gpu.py` | the NTK: its recursion (module docstring), `EPS`, `SW2`, `SB2`, `ntk_gpu`, `ntk_diag`, `kernel_panels_gpu` (KRR), `kernel_full_gpu` (the spectrum) |
-| `spectrum.py` | the dense eigensolver: `trusted_k`, `spectrum_gpu` (all eigenvalues), `reduce_gpu`, `sytrd_gpu`, `all_eigenvalues`, `qt_vector_gpu`, `target_powers` (dstemr in index ranges, `stemr_ranges`, `stemr_cuts`), `tail_sum` |
+| `spectrum.py` | the dense eigensolver: `spectrum_gpu` (all eigenvalues), `reduce_gpu`, `sytrd_gpu`, `all_eigenvalues`, `qt_vector_gpu`, `target_powers` (dstemr in index ranges, `stemr_ranges`, `stemr_cuts`), `tail_sum` |
 | `krr_gpu.py` | one KRR run: `krr_gpu`, `checkpoints`, `cholesky_train_gpu`, `potrf_gpu`, `train_labels_gpu`, `forward_solve_gpu`, `test_errors_gpu` |
 | `pipeline.py` | `run_all`, the `make_*` and `save_*` steps, the command line |
 | `post_processing.py` | reading the saved files; the means, SEMs, Richardson extrapolations; the fits and local exponents, each with its two uncertainties (over the samples, of the fit); the pooled KRR loss |
-| `gen_Zqq.py` | Pythia: `settings`, `generate` (final state and the snapshots after each emission), `save` |
+| `gen_Zqq.py` | Pythia: `settings`, `generate` (final state and the snapshots after each emission, up to `SNAPSHOT_MAX` partons), `save` |
+| `gen_uniform.py` | uniform events: `generate` (RAMBO at a fixed M), `generate_shower` (M drawn from a Z shower's final multiplicities), `save`, `save_shower` |
 | `EFP_Vvertex_features_generation.py` | the EFPs of multigraphs with at most V vertices and D edges, optionally without the graphs that cannot be M-coloured; V = 3 is passed to `EFP_3vertex_features_generation.py` |
 | `targets.py` | the labelled targets: `thrust`, `TARGETS` |
 | `ETC/LEGACY_ntk_cpu.py`, `ETC/LEGACY_krr_cpu.py` | the CPU NTK, spectrum and KRR on the old event layout; nothing live imports them (`ntk_gpu` = `ntk` bit for bit; the GPU KRR = the CPU KRR to rounding) |
 | `ETC/LEGACY_spectrum_krylov.py` | the block-Krylov top-N/30 spectrum, the CPU full spectrum and the tails from eigenvectors, with their pipeline steps, as they ran until 2026-12-12; a record, not imported by anything |
-| `jobs/` | the sbatch files (`events`, `features`, `spectra`, `krr`), the key they pass (`key.sh`), the environments |
+| `jobs/` | the sbatch files (`events`, `features`, `spectra`, `krr`, `clean`), the key they pass (`key.sh`), the environments of each cluster (`<cluster>_env.sh`, `<cluster>_gpu_env.sh`), and `run_key.sh`, which submits one key's whole chain |
 | `ETC/` | the LEGACY files and the experiments as they were run (SEM_Experimentation, Richardson_Exploration, the whitened-ridge notebooks, the old spectrum-plot notebook `NTK_spectrum_plots.ipynb`). Records: their imports point at the old layout, and they do not run as they are |
-| `plots/ntk_r_krr.py` | the figures of a key, one panel each: the NTK spectrum and a(k), the r plot and r(k) per target, the KRR learning curve and γ(P'), the local exponents of the three laws on one axis, the two uncertainties of each local exponent; the exponent tables; `save_all` |
-| `plots/style.py` | the figures' look: printed size, colours, the banded legend handle |
-| `plots/NTK-r-KRR/` | the saved figures and exponent tables, `<event name>/M<M>_<features>_<kernel>_<target>_L<depth>/{NTK, r/<target>, KRR, exponents, misc}/` |
+| `plots/ntk_r_krr.py` | the figures of a key: the departure figure (k* and the trusted ranges), then one panel each: the NTK spectrum (with and without its fit) and a(k), up to their trusted ranges, and the two side by side, the r plot and r(k) per target, the KRR learning curve and γ(P'), the local exponents of the three laws on one axis, the two uncertainties of each local exponent; the exponent tables; `save_all` |
+| `plots/style.py` | the figures' look: printed size, colours, the banded legend handle; `save` (a figure to `pdf/`, `png/` and `by-plot-type/`) |
+| `plots/pdf/`, `plots/png/` | the saved figures, the exponent tables among them (one tree of PDFs, the same tree of PNGs): `NTK-r-KRR/<event name>/M<M>_<features>_<kernel>_<target>_L<depth>/{NTK, r/<target>, KRR, exponents, misc}/` |
+| `plots/by-plot-type/` | the same PNGs, one folder per plot type (`ntk-spectrum/`, `ntk-departure-4-panels/`, `r-plot-thrust/`, …; `PLOT_TYPES` in `plots/ntk_r_krr.py`), each file named `<event name>__<key folder>.png`, to compare one figure across keys |
+| `plots/<narrative>/` | a narrative's own figures, .pdf and .png side by side, outside the folders above: `plots/GaussianAndCov/<event name>/<key>/` (`plots/ntk_vs_gaussians.py`) |
 | `notebooks/NTK-r-KRR.ipynb` | the same figures for a list of keys, with fit windows chosen live, and a table of the exponents |
 
 A job: `python pipeline.py --steps spectra --process Zqq --ecm 91.188 --alpha-s 0.1365 --alpha-s-running --massive --M 3
@@ -71,7 +75,7 @@ Pythia are imported inside the steps that need them.
 ## The data
 
 `data/<stage>/<event name>/M<M>/<features>/<kernel>/<target>/…`: each stage's folder is named by the key fields it
-depends on. The event name is `Zqq_E91.188_as0.1365running_massive` (process, ecm, alpha_s and whether it runs,
+depends on (`Mshower` for the showers' final states, which have no labelled target: `--M shower --target none`). The event name is `Zqq_E91.188_as0.1365running_massive` (process, ecm, alpha_s and whether it runs,
 massless or massive quarks). With massless quarks the EFPs of graphs that cannot be coloured with M colours vanish and
 are dropped from the features; with Pythia's masses they are kept (`drop_noncolourable` in the EFP code). The kernel
 name (`keys.kernel_name`) is the normalization and the bias variance: `std_sb0.1` (standardized only, σ_b² = 0.1,
@@ -87,7 +91,7 @@ tails/<ev>/M3/efpV3D20/std_sb0.1/thrust/…, K-random/…  T(1), …, T(n)
 krr/<ev>/M3/efpV3D20/std_sb0.1/thrust/L4_P<p_max>_NT<n_test>_gpu.npz
 ```
 
-The figures: `plots/NTK-r-KRR/<ev>/M3_efpV3D20_std_sb0.1_thrust_L4/` with `NTK/{spectrum,local_alpha,alpha_r_table}`, `r/<target>/{r_plot,r_local}`, `KRR/{krr,local_gamma}`, `exponents/{local_exponents,summary_table}` and `misc/uncertainties` (.pdf and .png), and `exponents/exponents.{md,json}`.
+The figures: `plots/pdf/NTK-r-KRR/<ev>/M3_efpV3D20_std_sb0.1_thrust_L4/` (the PNGs under `plots/png/`) with `NTK/{departure,spectrum,local_alpha,spectrum_and_local_alpha,spectrum_fit,alpha_r_table}`, `r/<target>/{r_plot,r_local}`, `KRR/{krr,local_gamma}`, `exponents/{local_exponents,summary_table}` and `misc/uncertainties`.
 
 The row table (`keys.py`): row i is the i-th M-particle event over the seed files in seed order. Blocks, in order:
 the N_STD standardization rows; the NTK samples (for each N in NTK_SIZES, NTK_SAMPLES samples of N rows, each followed
@@ -122,7 +126,7 @@ Overloaded letters, and the names used throughout:
 | `λ^inf` | the Richardson extrapolation 2 λ_k(N) − λ_k(N/2) |
 | `a(k)`, `r(k)` | the local exponents: minus the slope of ln λ against ln k (a local α, positive), and the slope of ln √T against ln λ, over the window k/√2 … √2 k (`WINDOW_FACTOR` = √2, `window_ranks`) |
 | `u_samples`, `u_fit` | the two uncertainties of a fitted exponent (`post_processing`, "Fits and their two uncertainties"): the SEM of the fits on the single samples or draws, and the slope error of the weighted fit to the mean curve; "over the samples" and "of the fit" in the tables |
-| `trusted_k(N)` | N/30: the modes of a spectrum of N events trusted as the N → ∞ spectrum; the local exponents stay inside it, and the default fit window (50, 1000) does at N = 1e5 |
+| `k*`, `trusted_range(key)` | k*: the mode from which the Richardson estimate at N_SMALL = NTK_SIZES[1] departs from the one at N_BIG = NTK_SIZES[0] (`post_processing.departure`: its deviation's moving average stays beyond 2 SEMs for a factor 2 in k); the trusted range at N_BIG is (N_BIG / N_SMALL) k*, one for the spectrum λ_k and one for the local exponent a(k); the figures of the spectra, the tails and the local exponents stop there |
 | `T`, `Q`, `d`, `e` | the tridiagonal form K = Q T Qᵀ of the kernel matrix (`sytrd_gpu`): `d` its diagonal, `e` its off-diagonal; Q is kept only as Householder reflectors |
 | `z_j`, `u_j` | the eigenvectors of T and of K, u_j = Q z_j; the powers use u_j · y = z_j · (Qᵀ y) |
 

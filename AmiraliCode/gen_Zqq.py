@@ -1,6 +1,8 @@
 import numpy as np
 import pythia8mc
 
+SNAPSHOT_MAX = 12  # a seed file keeps the snapshots with at most this many partons (and always the final state)
+
 
 def settings(seed, ecm=91.188, alpha_s=0.1365, alpha_s_order=1, pT_min=0.5, massless=False):
     """Pythia's settings for e+ e- -> gamma*/Z -> q qbar (q = d, u, s, c, b) with a final-state parton shower only; massless
@@ -37,10 +39,18 @@ def settings(seed, ecm=91.188, alpha_s=0.1365, alpha_s_order=1, pT_min=0.5, mass
 
 
 def make_pythia(seed, **kwargs):
+    """A Pythia instance initialized with settings(seed, **kwargs). TimeShower:alphaSvalue is set with forceParm:
+    readString refuses a value outside Pythia's range 0.06 to 0.25, which is a guard on the tune, not a limit of the
+    shower; the value Pythia then uses is checked to be the key's (the seed file's settings array records it)."""
     pythia = pythia8mc.Pythia("", False)
     for line in settings(seed, **kwargs):
-        assert pythia.readString(line), line
+        name, value = (s.strip() for s in line.split("="))
+        if name == "TimeShower:alphaSvalue":
+            pythia.settings.forceParm(name, float(value))
+        else:
+            assert pythia.readString(line), line
     assert pythia.init()
+    assert pythia.settings.parm("TimeShower:alphaSvalue") == kwargs.get("alpha_s", 0.1365), "alpha_s not set"
     return pythia
 
 
@@ -70,7 +80,11 @@ def primary_quarks(event):
     return found
 
 
-def snapshots(event):
+def snapshots(event, max_partons=None):
+    """The parton snapshots after each emission, in order: (momenta, ids, splitting) per emission, the active partons'
+    momenta and ids (momenta_and_ids) and the ids (emitter, daughter 1, daughter 2) of the splitting. With max_partons,
+    only the snapshots with at most that many partons are built (the walk over the emissions, with its checks, goes to
+    the end either way)."""
     active = set(primary_quarks(event))
     out = []
     i = max(active) + 1
@@ -81,20 +95,23 @@ def snapshots(event):
         assert event[i + 1].mother1() == emitter, i
         assert emitter in active and recoiler in active and emitter != recoiler, i
         active = active - {emitter, recoiler} | {i, i + 1, i + 2}
-        splitting = (event[emitter].id(), event[i].id(), event[i + 1].id())
-        out.append((*momenta_and_ids(event, sorted(active)), splitting))
+        if max_partons is None or len(active) <= max_partons:
+            splitting = (event[emitter].id(), event[i].id(), event[i + 1].id())
+            out.append((*momenta_and_ids(event, sorted(active)), splitting))
         i += 3
     assert sorted(active) == final_indices(event)
     return out
 
 
 def generate(n_events, seed, **kwargs):
+    """n_events showers: the final states, the snapshots after each emission up to SNAPSHOT_MAX partons (snapshot k has
+    k + 2 partons), and Pythia's version."""
     pythia = make_pythia(seed, **kwargs)
     finals, snaps = [], {}
     for e in range(n_events):
         assert pythia.next()
         finals.append(final_state(pythia.event))
-        for k, (p, pdg, splitting) in enumerate(snapshots(pythia.event), start=1):
+        for k, (p, pdg, splitting) in enumerate(snapshots(pythia.event, SNAPSHOT_MAX), start=1):
             snaps.setdefault(k, []).append((e, p, pdg, splitting))
     return finals, snaps, pythia.settings.parm("Pythia:versionNumber")
 
